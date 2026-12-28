@@ -35,3 +35,19 @@ lightstack --config lightstack.yaml collection-delete col_EXAMPLE --version 2
 Deletion removes **only the saved definition**. It never deletes source files or their indexed evidence. Definitions persist across index reset and show stale membership until corrected or explicitly deleted. Re-indexing the same document ID uses its current indexed evidence; no historical-byte pin is implied.
 
 The SDK exposes `LightStack.list_collections()`, `create_collection(name, doc_ids)`, `update_collection(collection_id, expected_version, name=..., doc_ids=...)`, and `delete_collection(collection_id, expected_version)`. Pass `collection_id` and `collection_version` to `query()` or `stream_query()` with an explicit direct mode. Invalid selections raise a typed collection error; there is no fallback to an unrestricted query. As with the index, the local service's operation gate assumes one owner process; cross-process index writers are not supported.
+
+## Optional authenticated Studio picker
+
+Set both `server.collection_picker_enabled: true` and
+`index.document_collections_enabled: true`, and configure a private bearer token
+(even for direct loopback). Manually refresh, choose a manifest-present collection,
+activate that exact version, select lexical/vector/hybrid mode, and send a query.
+The list exposes only display names, opaque IDs, versions and aggregate counts; it
+does not modify definitions or expose member IDs or paths. No default selection,
+automatic query, history, answer/evidence cache or competing metadata filter is
+used. The direct query checks exact version and native membership under the local
+operation gate; stale selection stays blocked until explicit reselection or clear.
+Definition reads use a bounded stable rollback-mode SQLite byte observation in
+memory, refusing WAL, sidecars, corrupt or changing files. Single-owner-process
+assumption remains; this is not an ACL, a historical pin, or real-browser
+qualification.

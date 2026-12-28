@@ -1,0 +1,50 @@
+# Local-first starter. Copy to lightstack.yaml and replace the two model names
+# with exact model IDs already provisioned on your own trusted local server.
+# Nothing here installs or pulls models. No network isolation is implied.
+mode: local
+runtime:
+  offline: true
+
+embedding:
+  provider: openai-compatible
+  model: replace-with-installed-embedding-model
+  base_url: http://127.0.0.1:11434/v1
+  # Leave unset for a local server that does not require a dedicated key.
+  api_key_env: LIGHTSTACK_LOCAL_EMBEDDING_KEY
+  batch_size: 16
+llm:
+  provider: ollama
+  model: replace-with-installed-chat-model
+  base_url: http://127.0.0.1:11434/v1
+  temperature: 0.2
+  max_tokens: 1024
+  # Set context_window_tokens after verifying your selected model's actual limit.
+  context_window_tokens: null
+rerank:
+  provider: none
+graph:
+  enabled: false
+  backend: sqlite
+cache:
+  enabled: false
+  evidence_enabled: false
+generation:
+  trace_enabled: false
+databases: {}
+ocr:
+  enabled: false  # turn on after provisioning local Tesseract and language data
+index:
+  root: .lightstack-offline
+  lexical_profile: legacy-v1
+  capture_source_receipts: false
+  document_collections_enabled: false
+  ann_enabled: false
+server:
+  host: 127.0.0.1
+  port: 8000
+  auth_token: null  # supply LIGHTSTACK_AUTH_TOKEN privately when enabling Studio controls
+  cors_origins: []
+  uploads_enabled: false
+  source_inventory_enabled: false
+  collection_picker_enabled: false
+  ingestion_job_status_enabled: false

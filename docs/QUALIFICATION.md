@@ -4,7 +4,7 @@ LightStack's native source-level checks, independently labeled fixed fixtures, a
 
 ## 1. Explicit offline preflight
 
-From an already installed environment, select your local configuration explicitly:
+From an already installed environment, select your local configuration explicitly: For a loopback-only starter, use `config.offline.example.yaml` with the exact model IDs already provisioned locally; the general example is hybrid and intentionally fails the strict offline preflight. The starter itself is not a runtime or network-isolation guarantee.
 
 ```sh
 python -m lightstack.qualification --config lightstack.yaml

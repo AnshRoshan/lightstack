@@ -171,6 +171,21 @@
       </div>
       <p id="filterError" role="status" aria-live="polite"></p>
     </details>
+    <details id="collectionFilters" style="max-width:900px;width:100%;margin:0 auto;padding:0 24px;color:var(--dim);">
+      <summary id="collectionSummary">Optional collection scope (off)</summary>
+      <p class="kv">Explicit local retrieval scope only, not access control or historical source versions. Requires lexical, vector or hybrid mode. No previous chat history or caches; cannot combine with metadata filters.</p>
+      <div class="filter-inputs">
+        <label>Saved collection
+          <select id="collectionPicker" disabled><option value="">Refresh collections first</option></select>
+        </label>
+        <button type="button" id="refreshCollections">Refresh collections</button>
+        <button type="button" id="activateCollection" disabled>Use selected scope</button>
+        <button type="button" id="clearCollection" disabled>Clear active scope</button>
+        <p id="collectionInventoryStatus" class="kv" role="status" aria-live="polite">Refresh explicitly. Membership labels are manifest-only; exact native membership is checked when you query.</p>
+        <p id="activeCollectionStatus" class="kv" role="status" aria-live="polite">No active collection.</p>
+      </div>
+      <p id="collectionError" role="status" aria-live="polite"></p>
+    </details>
     <label class="kv" style="max-width:900px;width:100%;margin:0 auto;padding:4px 24px;"><input type="checkbox" id="recordAnswerPacket"> Record this turn’s final answer for optional local packet export (expires with citation inspection).</label>
     <form id="ask">
       <textarea id="q" placeholder="Ask about your indexed corpus...  (Enter to send)"></textarea>
@@ -213,6 +228,12 @@
       <div id="uploadPreview" class="log" role="status" aria-live="polite">Preview a staged file to inspect bounded extraction and chunk samples before indexing.</div>
       <button type="button" class="primary" id="indexUploads" disabled style="width:100%;padding:9px 0;">Index checked staged files (offline)</button>
       <div id="uploadLog" class="log" role="status" aria-live="polite">Select files to begin.</div>
+
+      <h3 class="sec" style="margin-top:18px;">Recorded local ingestion jobs</h3>
+      <p class="kv">Optional, read-only. Recorded intent and outcomes only; not current index readiness or executor liveness.</p>
+      <button type="button" id="refreshRecordedJobs" style="width:100%;padding:9px 0;">Refresh recorded jobs</button>
+      <p id="recordedJobsStatus" class="kv" role="status" aria-live="polite">No job observation yet. Refresh explicitly.</p>
+      <div id="recordedJobsList"></div>
 
       <h3 class="sec" style="margin-top:18px;">Index files or folders (server-local paths)</h3>
       <div class="field"><label>Paths (comma-separated)</label>
@@ -633,8 +654,14 @@ function linkCitations(bubble, citations, scope) {
 }
 
 /* ---------- ask ---------- */
-async function ask(question, metadataFilter = null, recordAnswerPacket = false) {
-  addMsg('user', question);
+async function ask(question, metadataFilter = null, recordAnswerPacket = false, collectionScope = null) {
+  const userBubble = addMsg('user', question);
+  if (collectionScope) {
+    const label = document.createElement('div');
+    label.className = 'kv';
+    label.textContent = 'Collection scope: ' + collectionScope.name + ' · v' + collectionScope.collection_version;
+    userBubble.appendChild(label);
+  }
   const bubble = addMsg('assistant', '');
   renderSources([]);
   bubble.textContent = '';
@@ -645,7 +672,10 @@ async function ask(question, metadataFilter = null, recordAnswerPacket = false) 
     return authorizedFetch('/api/query', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({question, mode: $('#mode').value, session_id: SESSION, inspect_citations: true,
+      body: JSON.stringify({question, mode: $('#mode').value, inspect_citations: true,
+                            ...(collectionScope ? {collection_id: collectionScope.collection_id,
+                                              collection_version: collectionScope.collection_version, use_cache: false}
+                                              : {session_id: SESSION}),
                             ...(metadataFilter ? {metadata_filter: metadataFilter} : {}),
                             ...(recordAnswerPacket ? {record_answer_packet:true} : {})})
     });
@@ -690,10 +720,12 @@ async function ask(question, metadataFilter = null, recordAnswerPacket = false) 
           closeTrace();
           failed = true;
           bubble.textContent = safeQueryError(ev.code);
+          if (collectionScope) blockMatchingCollection(collectionScope);
         } else if (ev.type === 'done') {
           closeTrace();
           finished = true;
           bubble.textContent = ev.error ? safeQueryError(ev.error_code) : String(ev.answer ?? '');
+          if (ev.error && collectionScope) blockMatchingCollection(collectionScope);
           renderSources(ev.citations, ev.citation_scope);
           linkCitations(bubble, ev.citations, ev.citation_scope);
           if (!ev.error && ev.cached) {
@@ -703,8 +735,12 @@ async function ask(question, metadataFilter = null, recordAnswerPacket = false) 
         }
       }
     }
-    if (!finished && !failed) bubble.textContent = 'Query interrupted before completion.';
+    if (!finished && !failed) {
+      bubble.textContent = 'Query interrupted before completion.';
+      if (collectionScope) blockMatchingCollection(collectionScope);
+    }
   } catch (e) {
+    if (collectionScope) blockMatchingCollection(collectionScope);
     bubble.textContent = e.message === 'Authentication required.' ? e.message : 'Query unavailable. Check the local server logs.';
   } finally {
     think.classList.remove('thinking');
@@ -713,6 +749,7 @@ async function ask(question, metadataFilter = null, recordAnswerPacket = false) 
 }
 
 function safeQueryError(code) {
+  if (code === 'collection_scope_unavailable') return 'Selected collection unavailable. Refresh and explicitly reselect its current version.';
   if (code === 'metadata_filter_unavailable') return 'Metadata-filtered retrieval unavailable. Narrow the filter or check index readiness.';
   if (code === 'corpus_recovery_required') return 'The indexed corpus needs recovery. Use index-doctor or the read-only recovery plan before querying.';
   return 'Query failed. Check the local server logs.';
@@ -735,6 +772,7 @@ function clearSourceInventory(message) {
   $('#sourceInventoryStatus').textContent = message;
 }
 function invalidateSourceInventory() {
+  invalidateCollectionPicker();
   inventoryGeneration++;
   clearSourceInventory('Indexed sources may have changed. Refresh inventory before selecting.');
   $('#refreshSourceInventory').disabled = false;
@@ -866,20 +904,242 @@ for (const field of filterFields) {
     $('#filterError').textContent = '';
   });
 }
+/* ---------- recorded ingestion job display ---------- */
+const recordedJobStates = ['queued','running','succeeded','failed','interrupted','cancelled'];
+const recordedJobTerminal = ['succeeded','failed','interrupted','cancelled'];
+let recordedJobsGeneration = 0;
+function clearRecordedJobs(message) {
+  $('#recordedJobsList').replaceChildren();
+  $('#recordedJobsStatus').textContent = message;
+}
+function exactObjectKeys(value, keys) {
+  return value && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.prototype.hasOwnProperty.call(value,key));
+}
+function validRecordedJobs(report) {
+  const stateCounts = Object.fromEntries(recordedJobStates.map(state => [state,0]));
+  const idSet = new Set();
+  let totalFiles = 0, pending = 0;
+  if (!exactObjectKeys(report, ['kind','status','jobs','counts','scope','current_index_ready','executor_liveness_verified']) ||
+      report.kind !== 'lightstack-recorded-ingestion-jobs/v1' || report.status !== 'recorded' ||
+      report.current_index_ready !== null || report.executor_liveness_verified !== false ||
+      typeof report.scope !== 'string' || !Array.isArray(report.jobs) || report.jobs.length > 128 ||
+      !exactObjectKeys(report.counts, ['jobs','selected_files','publication_reviews_pending',...recordedJobStates])) return false;
+  for (const job of report.jobs) {
+    if (!exactObjectKeys(job,['job_id','recorded_state','progress','publication_review_pending']) ||
+        typeof job.job_id !== 'string' || !/^[0-9a-f]{32}$/.test(job.job_id) || idSet.has(job.job_id) ||
+        !recordedJobStates.includes(job.recorded_state) || typeof job.publication_review_pending !== 'boolean' ||
+        !exactObjectKeys(job.progress,['total','terminal',...recordedJobStates]) ||
+        Object.values(job.progress).some(n => !Number.isSafeInteger(n) || n < 0 || n > 64)) return false;
+    const p = job.progress;
+    if (p.total < 1 || p.total !== recordedJobStates.reduce((sum,state) => sum+p[state],0) ||
+        p.terminal !== recordedJobTerminal.reduce((sum,state) => sum+p[state],0)) return false;
+    const terminal = ['cancelled','interrupted','failed','succeeded'].find(state => p[state]);
+    if ((job.recorded_state === 'queued' && (!p.queued || p.running || p.cancelled || p.interrupted)) ||
+        (job.recorded_state === 'running' && p.running !== 1) ||
+        (recordedJobTerminal.includes(job.recorded_state) && (p.queued || p.running || job.recorded_state !== terminal))) return false;
+    idSet.add(job.job_id);
+    stateCounts[job.recorded_state]++;
+    totalFiles += p.total;
+    if (job.publication_review_pending) pending++;
+  }
+  return totalFiles <= 1024 && stateCounts.running <= 1 &&
+    report.counts.jobs === report.jobs.length && report.counts.selected_files === totalFiles &&
+    report.counts.publication_reviews_pending === pending &&
+    recordedJobStates.every(state => report.counts[state] === stateCounts[state]);
+}
+async function refreshRecordedJobs() {
+  const generation = ++recordedJobsGeneration;
+  const button = $('#refreshRecordedJobs');
+  button.disabled = true;
+  clearRecordedJobs('Checking recorded local jobs…');
+  try {
+    const response = await authorizedFetch('/api/ingestion-jobs');
+    if (generation !== recordedJobsGeneration) return;
+    if (!response.ok) {
+      clearRecordedJobs(response.status === 404 ? 'Recorded job status is disabled.' :
+        response.status === 403 || response.status === 401 ? 'Configured access token required.' :
+        'Recorded job status unavailable. Refresh later or inspect the local CLI.');
+      return;
+    }
+    const report = await response.json();
+    if (generation !== recordedJobsGeneration) return;
+    if (!validRecordedJobs(report)) throw new Error('Invalid recorded job observation');
+    const list = $('#recordedJobsList');
+    for (const job of report.jobs) {
+      const row = document.createElement('div');
+      row.className = 'kv';
+      row.textContent = 'Job ' + job.job_id + ' · ' +
+        (job.recorded_state === 'running' ? 'running (liveness unverified)' : job.recorded_state) +
+        ' · ' + job.progress.terminal + '/' + job.progress.total + ' recorded terminal outcomes' +
+        (job.publication_review_pending ? ' · publication review pending' : '');
+      list.appendChild(row);
+    }
+    $('#recordedJobsStatus').textContent = report.jobs.length ?
+      report.jobs.length + ' recorded jobs · ' + report.counts.publication_reviews_pending + ' pending reviews. No readiness or liveness assertion.' :
+      'No recorded jobs. No readiness or liveness assertion.';
+  } catch {
+    if (generation === recordedJobsGeneration) clearRecordedJobs('Recorded job status unavailable.');
+  } finally {
+    if (generation === recordedJobsGeneration) button.disabled = false;
+  }
+}
+$('#refreshRecordedJobs').addEventListener('click', refreshRecordedJobs);
+
+/* ---------- explicit local collection scope ---------- */
+const collectionIdPattern = /^col_[0-9a-f]{32}$/;
+let collectionGeneration = 0;
+let availableCollections = new Map();
+let activeCollection = null;
+let collectionBlocked = false;
+function renderActiveCollection() {
+  $('#clearCollection').disabled = !activeCollection;
+  $('#collectionSummary').textContent = activeCollection ?
+    'Optional collection scope (active)' : 'Optional collection scope (off)';
+  $('#activeCollectionStatus').textContent = activeCollection ?
+    activeCollection.name + ' · v' + activeCollection.version + ' · ' + activeCollection.source_count +
+    ' sources' + (collectionBlocked ? ' · reselect current version or explicitly clear to query.' : ' · native membership checked on query.') :
+    'No active collection.';
+}
+function clearCollectionInventory(message) {
+  availableCollections = new Map();
+  const picker = $('#collectionPicker');
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = 'Refresh collections first';
+  picker.replaceChildren(placeholder);
+  picker.value = '';
+  picker.disabled = true;
+  $('#activateCollection').disabled = true;
+  $('#collectionInventoryStatus').textContent = message;
+  if (activeCollection) collectionBlocked = true;
+  renderActiveCollection();
+}
+function invalidateCollectionPicker() {
+  collectionGeneration++;
+  clearCollectionInventory('Indexed sources may have changed. Refresh and explicitly reselect a collection.');
+  $('#refreshCollections').disabled = false;
+}
+function validCollectionPickerRow(row) {
+  return row && typeof row.collection_id === 'string' && collectionIdPattern.test(row.collection_id) &&
+    typeof row.name === 'string' && row.name.trim() === row.name && Array.from(row.name).length >= 1 &&
+    Array.from(row.name).length <= 80 && !/[\\/<>\u0000-\u001f\u007f]/.test(row.name) &&
+    Number.isSafeInteger(row.version) && row.version >= 1 && row.version <= 2147483647 &&
+    Number.isSafeInteger(row.source_count) && row.source_count >= 1 && row.source_count <= 16 &&
+    Number.isSafeInteger(row.missing_source_count) && row.missing_source_count >= 0 &&
+    row.missing_source_count <= row.source_count &&
+    row.membership_status === (row.missing_source_count ? 'stale' : 'manifest_ready');
+}
+async function refreshCollections() {
+  const generation = ++collectionGeneration;
+  const refresh = $('#refreshCollections');
+  refresh.disabled = true;
+  clearCollectionInventory('Checking saved collection definitions…');
+  try {
+    const response = await authorizedFetch('/api/collections');
+    if (generation !== collectionGeneration) return;
+    if (response.status === 404) {
+      clearCollectionInventory('Collection picker is disabled or needs a configured access token.');
+      return;
+    }
+    if (!response.ok) {
+      clearCollectionInventory(response.status === 401 ? 'Authentication required.' : 'Collection picker unavailable.');
+      return;
+    }
+    const report = await response.json();
+    if (generation !== collectionGeneration) return;
+    if (!report || report.scope !== 'local_collection_manifest_only_not_acl' ||
+        !Array.isArray(report.collections) || report.collections.length > 64 ||
+        report.collection_count !== report.collections.length) throw new Error('Invalid collection inventory.');
+    const rows = new Map();
+    for (const row of report.collections) {
+      if (!validCollectionPickerRow(row) || rows.has(row.collection_id)) throw new Error('Invalid collection definition.');
+      rows.set(row.collection_id, row);
+    }
+    const picker = $('#collectionPicker');
+    for (const row of rows.values()) {
+      const option = document.createElement('option');
+      option.value = row.collection_id;
+      option.textContent = row.name + ' · v' + row.version + ' · ' + row.source_count + ' sources · ' +
+        (row.membership_status === 'stale' ? row.missing_source_count + ' missing (stale)' : 'manifest membership present');
+      option.disabled = row.membership_status === 'stale';
+      picker.appendChild(option);
+    }
+    availableCollections = rows;
+    picker.value = '';
+    picker.disabled = rows.size === 0;
+    $('#collectionInventoryStatus').textContent = rows.size ?
+      rows.size + ' saved definitions. Choose an eligible scope and activate it explicitly.' :
+      'No saved collection definitions.';
+  } catch {
+    if (generation === collectionGeneration) clearCollectionInventory('Collection picker unavailable.');
+  } finally {
+    if (generation === collectionGeneration) refresh.disabled = false;
+  }
+}
+function activateCollection() {
+  const row = availableCollections.get($('#collectionPicker').value);
+  if (!row || row.membership_status !== 'manifest_ready') return;
+  activeCollection = row;
+  collectionBlocked = false;
+  $('#collectionError').textContent = '';
+  renderActiveCollection();
+}
+function clearActiveCollection() {
+  activeCollection = null;
+  collectionBlocked = false;
+  $('#collectionError').textContent = '';
+  renderActiveCollection();
+}
+function blockMatchingCollection(scope) {
+  if (!activeCollection || activeCollection.collection_id !== scope.collection_id ||
+      activeCollection.version !== scope.collection_version) return;
+  collectionGeneration++;
+  clearCollectionInventory('Collection query unavailable. Refresh and explicitly reselect the current definition.');
+  $('#refreshCollections').disabled = false;
+}
+function readCollectionScope(metadataFilter = null) {
+  if (!activeCollection) return null;
+  if (collectionBlocked) throw new Error('Refresh and reselect the collection or explicitly clear the active scope.');
+  if (metadataFilter) throw new Error('A collection cannot be combined with metadata filters.');
+  if (!['lexical','vector','hybrid'].includes($('#mode').value)) throw new Error('Select explicit lexical, vector or hybrid mode for the collection.');
+  return {
+    collection_id: activeCollection.collection_id,
+    collection_version: activeCollection.version,
+    name: activeCollection.name,
+  };
+}
+$('#refreshCollections').addEventListener('click', refreshCollections);
+$('#activateCollection').addEventListener('click', activateCollection);
+$('#clearCollection').addEventListener('click', clearActiveCollection);
+$('#collectionPicker').addEventListener('change', () => {
+  const selected = availableCollections.get($('#collectionPicker').value);
+  $('#activateCollection').disabled = !selected || selected.membership_status !== 'manifest_ready';
+});
 $('#ask').addEventListener('submit', e => {
   e.preventDefault();
   const q = $('#q').value.trim();
   if (!q || busy) return;
+  let metadataFilter, collectionScope;
   try {
-    const metadataFilter = readMetadataFilter();
+    metadataFilter = readMetadataFilter();
     $('#filterError').textContent = '';
-    const recordAnswer = $('#recordAnswerPacket').checked === true;
-    $('#recordAnswerPacket').checked = false;
-    $('#q').value = ''; return ask(q, metadataFilter, recordAnswer);
   } catch (error) {
     $('#filterError').textContent = String(error.message || 'Invalid metadata filter.');
     $('#metadataFilters').open = true;
+    return;
   }
+  try {
+    collectionScope = readCollectionScope(metadataFilter);
+    $('#collectionError').textContent = '';
+  } catch (error) {
+    $('#collectionError').textContent = String(error.message || 'Invalid collection scope.');
+    $('#collectionFilters').open = true;
+    return;
+  }
+  const recordAnswer = $('#recordAnswerPacket').checked === true;
+  $('#recordAnswerPacket').checked = false;
+  $('#q').value = ''; return ask(q, metadataFilter, recordAnswer, collectionScope);
 });
 $('#q').addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('#ask').requestSubmit(); }

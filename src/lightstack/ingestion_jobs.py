@@ -196,7 +196,10 @@ class IngestionJobLedger:
     owner stopped before explicitly marking it interrupted.
     """
 
-    def __init__(self, directory: Path, *, create: bool = True, read_only: bool = False):
+    def __init__(
+        self, directory: Path, *, create: bool = True, read_only: bool = False,
+        _snapshot_bytes: bytes | None = None,
+    ):
         self.directory = Path(directory)
         self.path = self.directory / _FILENAME
         self._lock = Lock()
@@ -206,23 +209,40 @@ class IngestionJobLedger:
         self._conn: sqlite3.Connection | None = None
         created = False
         try:
-            if self.directory.is_symlink() or not self.directory.is_dir() or self.path.is_symlink():
-                raise JobError("ingestion job ledger requires an existing local directory")
-            if not self.path.exists():
-                if create is not True or self._read_only:
-                    raise JobError("ingestion job ledger does not exist")
-                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                os.close(fd)
-                created = True
-            info = self.path.stat(follow_symlinks=False)
-            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_DB_BYTES or info.st_nlink != 1:
-                raise JobError("ingestion job ledger file is invalid or oversized")
-            if os.name == "posix" and stat.S_IMODE(info.st_mode) & 0o077:
-                raise JobError("ingestion job ledger requires private file permissions")
-            mode = "ro" if self._read_only else "rw"
-            self._conn = sqlite3.connect(
-                self.path.absolute().as_uri() + f"?mode={mode}", uri=True, timeout=5, check_same_thread=False,
-            )
+            if _snapshot_bytes is not None:
+                # The authenticated display-only path never opens a filesystem
+                # SQLite connection. Its bounded stable rollback snapshot was
+                # independently observed first; never admit it for mutations.
+                if (
+                    create is not False or not self._read_only or not isinstance(_snapshot_bytes, bytes)
+                    or not 100 <= len(_snapshot_bytes) <= _MAX_DB_BYTES
+                    or _snapshot_bytes[:16] != b"SQLite format 3\x00"
+                    or _snapshot_bytes[18:20] != b"\x01\x01"
+                ):
+                    raise JobError("invalid read-only ingestion ledger observation")
+                from .local_sqlite_snapshot import deserialize_rollback_observation
+
+                self._conn = deserialize_rollback_observation(
+                    _snapshot_bytes, max_bytes=_MAX_DB_BYTES, check_same_thread=False,
+                )
+            else:
+                if self.directory.is_symlink() or not self.directory.is_dir() or self.path.is_symlink():
+                    raise JobError("ingestion job ledger requires an existing local directory")
+                if not self.path.exists():
+                    if create is not True or self._read_only:
+                        raise JobError("ingestion job ledger does not exist")
+                    fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    os.close(fd)
+                    created = True
+                info = self.path.stat(follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_DB_BYTES or info.st_nlink != 1:
+                    raise JobError("ingestion job ledger file is invalid or oversized")
+                if os.name == "posix" and stat.S_IMODE(info.st_mode) & 0o077:
+                    raise JobError("ingestion job ledger requires private file permissions")
+                mode = "ro" if self._read_only else "rw"
+                self._conn = sqlite3.connect(
+                    self.path.absolute().as_uri() + f"?mode={mode}", uri=True, timeout=5, check_same_thread=False,
+                )
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA trusted_schema=OFF")
             if created:
@@ -414,6 +434,54 @@ class IngestionJobLedger:
         with self._lock:
             rows = self._db.execute("SELECT * FROM jobs ORDER BY seq DESC LIMIT ?", (limit,)).fetchall()
             return [self._snapshot(row) for row in rows]
+
+    def _redacted_status(self) -> dict[str, Any]:
+        """One validated read of a private immutable in-memory observation."""
+        from .ingestion_job_status import JobStatusUnavailable, project_recorded_jobs
+
+        if not self._read_only:
+            raise JobStatusUnavailable()
+        with self._lock:
+            try:
+                self._db.execute("BEGIN")
+                if self._db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise JobStatusUnavailable()
+                rows = self._db.execute("SELECT * FROM jobs ORDER BY seq DESC LIMIT ?", (_MAX_JOBS + 1,)).fetchall()
+                if len(rows) > _MAX_JOBS:
+                    raise JobStatusUnavailable()
+                jobs = []
+                review_required = set()
+                file_total = 0
+                for row in rows:
+                    files = self._validated_files(row)
+                    states = Counter(file["state"] for file in files)
+                    file_total += len(files)
+                    if file_total > _MAX_FILES_TOTAL:
+                        raise JobStatusUnavailable()
+                    if self._requires_review(files):
+                        review_required.add(row["job_id"])
+                    jobs.append({
+                        "job_id": row["job_id"], "state": row["state"],
+                        "progress": {
+                            "total": len(files), "terminal": sum(states[state] for state in _TERMINAL),
+                            **{state: states[state] for state in ("queued", "running", "succeeded", "failed", "interrupted", "cancelled")},
+                        },
+                    })
+                if self._db.execute("SELECT COUNT(*) FROM files").fetchone()[0] != file_total:
+                    raise JobStatusUnavailable()
+                reviews = self._db.execute("SELECT job_id,acknowledged FROM publication_reviews LIMIT ?", (_MAX_JOBS + 1,)).fetchall()
+                acknowledged = {row["job_id"] for row in reviews}
+                if (
+                    len(reviews) != len(acknowledged) or len(reviews) > _MAX_JOBS
+                    or not acknowledged <= review_required
+                    or any(type(row["acknowledged"]) is not int or row["acknowledged"] != 1 for row in reviews)
+                ):
+                    raise JobStatusUnavailable()
+                return project_recorded_jobs(jobs, sorted(review_required - acknowledged))
+            except Exception:
+                raise JobStatusUnavailable() from None
+            finally:
+                self._db.rollback()
 
     def _enqueue(
         self, request_id: str, sources: Sequence[SelectedSource], profile: str, options: IngestionOptions,
@@ -668,3 +736,20 @@ class IngestionJobLedger:
                 self._acknowledge_review(job)
             options = IngestionOptions(bool(job["enrich"]), bool(job["with_graph"]), bool(job["force"]))
             return self._enqueue(request_id, expected, profile_digest, options, job_id)
+
+
+def read_redacted_ingestion_jobs(directory: Path) -> dict[str, Any]:
+    """Read only the recorded local ledger, including unresolved review state.
+
+    No ledger or SQLite sidecar is created; failures are intentionally generic.
+    This does not admit queries on a dirty corpus or verify an executor's liveness.
+    """
+    from .ingestion_job_status import JobStatusUnavailable, read_quiescent_ledger_bytes
+
+    directory = Path(directory)
+    try:
+        observed = read_quiescent_ledger_bytes(directory / _FILENAME)
+        with IngestionJobLedger(directory, create=False, read_only=True, _snapshot_bytes=observed) as ledger:
+            return ledger._redacted_status()
+    except Exception:
+        raise JobStatusUnavailable() from None

@@ -83,3 +83,21 @@ and a 16 MiB database page budget; it refuses new work at capacity instead of
 silently dropping receipts. The single-owner file commit workflow is not
 cross-process native index locking. Do not run another index writer process
 concurrently.
+
+## Optional authenticated Studio status
+
+Set `server.ingestion_job_status_enabled: true` and configure a private bearer
+token, even on direct loopback. The Data pane's explicit Refresh recorded jobs
+action reads a bounded local ledger observation. It returns only opaque job IDs,
+recorded state, aggregate file progress and pending-review flags, never source
+paths, bytes, digests, request IDs or private errors. No automatic polling,
+execution, cancellation, retry, source read or readiness claim occurs. A
+recorded running state does not prove the original executor is alive.
+
+The endpoint allows one observation at a time and deserializes a stable existing
+rollback-mode main file into a query-only in-memory SQLite copy. Missing,
+corrupt, changing, WAL-mode or unsettled-journal files are unavailable rather
+than initialized or recovered. The snapshot check cannot establish an
+interprocess lock or prove crash recovery. Dirty publication still blocks normal
+corpus queries independently. Studio interaction is source/API and synthetic
+JavaScript tested; a real browser journey remains a separate local gate.

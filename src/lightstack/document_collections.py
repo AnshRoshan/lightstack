@@ -21,6 +21,11 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from .errors import LightStackError
+from .local_sqlite_snapshot import (
+    LocalSnapshotUnavailable,
+    _no_sidecars,
+    open_quiescent_rollback_snapshot,
+)
 from .metadata_filters import MetadataFilter
 from .source_inventory import InventoryUnavailable, _read_fixed, _signature, inspect_sources
 
@@ -127,6 +132,10 @@ class DocumentCollections:
     def _connection(self, *, write: bool, allow_create: bool = False):
         """Never create a file on read; reject malformed or oversized stores."""
         try:
+            if not write:
+                if self.path.parent.is_symlink():
+                    raise CollectionUnavailable("Collection definitions are unavailable.")
+                _no_sidecars(self.path)
             try:
                 info = self.path.lstat()
             except FileNotFoundError:
@@ -147,8 +156,10 @@ class DocumentCollections:
                     raise CollectionUnavailable("Collection definitions are unavailable or exceed bounds.")
                 created = False
 
-            uri = self.path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro")
-            conn = sqlite3.connect(uri, uri=True, timeout=0.25)
+            if write:
+                conn = sqlite3.connect(self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=0.25)
+            else:
+                conn = open_quiescent_rollback_snapshot(self.path, max_bytes=MAX_STORE_BYTES)
             try:
                 conn.execute("PRAGMA trusted_schema=OFF")
                 if created:
@@ -170,7 +181,7 @@ class DocumentCollections:
                 fields = [row[1] for row in conn.execute("PRAGMA table_info(collections)")]
                 if fields != ["collection_id", "name", "name_key", "version", "doc_ids"]:
                     raise CollectionUnavailable("Collection definitions are unavailable or invalid.")
-                if conn.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+                if write and conn.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
                     raise CollectionUnavailable("Collection definitions use an unsupported storage mode.")
                 if write:
                     conn.execute("PRAGMA secure_delete=ON")
@@ -179,11 +190,15 @@ class DocumentCollections:
                         raise CollectionUnavailable("Collection definitions use an unsupported page size.")
                     conn.execute(f"PRAGMA max_page_count={MAX_STORE_BYTES // page_size}")
                 yield conn
+                if not write:
+                    _no_sidecars(self.path)
+                    if _signature(self.path.lstat()) != _signature(info):
+                        raise CollectionUnavailable("Collection definitions changed; refresh before selecting.")
             finally:
                 conn.close()
         except CollectionUnavailable:
             raise
-        except (sqlite3.Error, OSError, TypeError, ValueError, OverflowError):
+        except (LocalSnapshotUnavailable, sqlite3.Error, OSError, TypeError, ValueError, OverflowError):
             raise CollectionUnavailable("Collection definitions could not be read or updated safely.") from None
 
     @staticmethod
