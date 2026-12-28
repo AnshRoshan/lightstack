@@ -98,6 +98,7 @@ class IndexConfig(BaseModel):
     capture_source_receipts: bool = False  # opt-in verified native source byte snapshot
     capture_cross_references: bool = False  # narrow complete raw Markdown certificates; requires source receipts
     document_collections_enabled: bool = False  # explicit local retrieval definitions, not ACLs
+    ann_enabled: bool = Field(default=False, strict=True)  # explicit qualified local IVF_FLAT derivative; exact by default
 
 
 class GenerationConfig(BaseModel):

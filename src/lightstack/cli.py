@@ -281,6 +281,36 @@ def index_doctor_command(
         raise typer.Exit(1)
 
 
+@app.command("ann-status")
+def ann_status_command(config: Path | None = typer.Option(None, "--config", "-c", hidden=True)):
+    """Read local ANN eligibility; never load a model or build an index."""
+    from .errors import LightStackError
+
+    try:
+        report = _service(config).ann_status()
+    except LightStackError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from None
+    typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
+
+
+@app.command("ann-build")
+def ann_build_command(
+    partitions: int = typer.Option(8, "--partitions", help="IVF partition count (4-64)"),
+    nprobes: int = typer.Option(4, "--nprobes", help="Fixed probe count (at least four)"),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Explicitly build the local owned IVF_FLAT/L2 derivative; never replace one."""
+    from .errors import LightStackError
+
+    try:
+        report = _service(config).build_ann(partitions=partitions, nprobes=nprobes)
+    except LightStackError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from None
+    typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
+
+
 @app.command("index-backup")
 def index_backup_command(
     destination: Path = typer.Argument(..., help="New local ZIP outside the index root"),
@@ -580,6 +610,25 @@ def query_as_of_command(
         raise typer.Exit(2) from None
     except Exception:
         typer.echo("exact as-of query unavailable", err=True)
+        raise typer.Exit(2) from None
+    typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+
+
+@app.command("inspect-pdf-layout")
+def inspect_pdf_layout_command(
+    file: Path = typer.Argument(..., help="Explicit local PDF to inspect"),
+    page: int = typer.Argument(..., help="One-based physical PDF page number", min=1, max=2000),
+    language: str = typer.Option("eng", "--language", help="Already installed Tesseract language(s)"),
+    dpi: int = typer.Option(220, "--dpi", min=96, max=300),
+):
+    """Inspect exact textless-page OCR raster boxes locally; no index or model."""
+    from .ingestion.pdf_layout_inspection import LayoutInspectionError, inspect_pdf_layout
+    from .ingestion.pdf_ocr import OcrOptions
+
+    try:
+        result = inspect_pdf_layout(file, page, options=OcrOptions(language=language, dpi=dpi))
+    except (LayoutInspectionError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
         raise typer.Exit(2) from None
     typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
 

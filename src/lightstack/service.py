@@ -183,9 +183,12 @@ class LightStack:
 
     @property
     def llm(self) -> LLMProvider:
+        from .providers.budgeted_llm import enforce_prompt_budget
+
         with self._components_lock:
             if self._llm is None:
                 self._llm = make_llm_provider(self.cfg.llm, offline=self.cfg.runtime.offline)
+            self._llm = enforce_prompt_budget(self._llm, self.cfg.llm.context_window_tokens)
             return self._llm
 
     @property
@@ -209,8 +212,19 @@ class LightStack:
     def vector(self) -> VectorStore:
         with self._components_lock:
             if self._vector is None:
-                self._vector = VectorStore(self.root)
+                self._vector = VectorStore(
+                    self.root, ann_enabled=lambda: self.cfg.index.ann_enabled,
+                    ann_embedding_identity=self._ann_embedding_identity,
+                )
             return self._vector
+
+    def _ann_embedding_identity(self) -> tuple[str | None, int | None]:
+        # Dense retrieval has already obtained the query embedding. Do not
+        # initialize a provider or request another model call for ANN admission.
+        provider = self._embeddings
+        if provider is None:
+            return None, None
+        return embedding_profile(self.cfg, provider), provider.dim
 
     @property
     def graph(self) -> GraphStore | None:
@@ -896,6 +910,9 @@ class LightStack:
         stateless_cache = (
             use_cache and session_id is None and exact_identifier is None
             and metadata_filter is None and not query_variants
+            # An optional approximate derivative can become stale or fail at
+            # execution. No shared exact/ANN answer or evidence cache mixing.
+            and not (self.cfg.index.ann_enabled and mode in {"vector", "hybrid", "auto", "agentic"})
         )
         evidence_requested = stateless_cache and self.cfg.cache.evidence_enabled and mode in EVIDENCE_CACHE_MODES
         evidence_revision = ready_corpus_revision(self.root) if evidence_requested else None
@@ -1591,6 +1608,18 @@ class LightStack:
                 raise FilterUnavailable("Metadata-filtered retrieval unavailable.")
             raise LightStackError("Query did not complete normally. Check the local server logs.")
         return Answer(text=answer_text, citations=citations, steps=steps)
+
+    def ann_status(self) -> dict[str, Any]:
+        """Read the local derivative without loading models or changing the index."""
+        with self._operation():
+            self._publication_guard.require()
+            return self.vector.ann_status()
+
+    def build_ann(self, *, partitions: int = 8, nprobes: int = 4) -> dict[str, Any]:
+        """Explicit local ANN build, independent of query opt-in configuration."""
+        with self._operation(write=True):
+            self._publication_guard.require()
+            return self.vector.build_ann(partitions=partitions, nprobes=nprobes)
 
     def status(self) -> dict[str, Any]:
         with self._operation():

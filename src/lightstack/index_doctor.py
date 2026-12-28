@@ -8,6 +8,15 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from .index_physical_coverage import (
+    PhysicalPageRecord,
+    finite_json_float,
+    inspect_physical_coverage,
+    lexical_page_observation,
+    reject_json_constant,
+    unique_json_object,
+)
+
 MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 MAX_MANIFEST_ROWS = 5_000
 MAX_INDEX_ROWS = 10_000
@@ -60,7 +69,10 @@ def _manifest(data: bytes) -> tuple[dict[str, int], list[dict[str, Any]]]:
     for line in lines:
         if not line.strip():
             continue
-        row = json.loads(line)
+        row = json.loads(
+            line, object_pairs_hook=unique_json_object,
+            parse_constant=reject_json_constant, parse_float=finite_json_float,
+        )
         if not isinstance(row, dict):
             raise ValueError("invalid manifest row")
         source, doc_id, chunks = row.get("path"), row.get("doc_id"), row.get("chunks")
@@ -81,35 +93,39 @@ def _manifest(data: bytes) -> tuple[dict[str, int], list[dict[str, Any]]]:
     return counts, rows
 
 
-def _lexical(root: Path) -> tuple[int, list[tuple[str, str, str]] | None]:
+def _lexical(root: Path) -> tuple[int, list[tuple[str, str, str]] | None, list[PhysicalPageRecord] | None]:
     directory = root / "lexical"
     _local_tree(directory)
     if not directory.exists():
-        return 0, []
+        return 0, [], []
     import tantivy
 
     if not tantivy.Index.exists(str(directory)):
         if any(directory.iterdir()):
             raise ValueError("unreadable lexical index")
-        return 0, []
+        return 0, [], []
     index = tantivy.Index.open(str(directory))
     searcher = index.searcher()
     count = searcher.num_docs
     if count > MAX_INDEX_ROWS:
-        return count, None
+        return count, None, None
     if not count:
-        return 0, []
+        return 0, [], []
     hits = searcher.search(tantivy.Query.all_query(), limit=count).hits
     if len(hits) != count:
         raise ValueError("inconsistent lexical read")
     rows = []
+    pages = []
     for _, address in hits:
         doc = searcher.doc(address)
-        identity = [doc.get_first(field) for field in ("id", "doc_id", "kind")]
-        if not all(isinstance(value, str) and 0 < len(value) <= 1024 for value in identity):
-            raise ValueError("invalid lexical identity")
+        values = [doc.get_all(field) for field in ("id", "doc_id", "kind")]
+        if not all(len(value) == 1 and isinstance(value[0], str) and 0 < len(value[0]) <= 1024 for value in values):
+            raise ValueError("invalid or ambiguous lexical identity")
+        identity = [value[0] for value in values]
         rows.append(tuple(identity))
-    return count, rows
+        if identity[2] == "page":
+            pages.append(lexical_page_observation(identity[1], doc.get_all("meta")))
+    return count, rows, pages
 
 
 def _vector(root: Path) -> tuple[int, list[tuple[str, str]] | None, bool]:
@@ -151,8 +167,10 @@ def inspect_index(root: Path) -> dict[str, Any]:
     """Return bounded counts/state, without opening source paths or creating stores.
 
     Healthy means the checked manifest and bounded local index identities agreed
-    during inspection; neither source freshness, vector contents nor graph edges
-    are verified. Stop other writers before inspecting; there is no global lock.
+    during inspection; validated native PDF/PPT extraction coverage also has a
+    bounded physical page/slide membership check. Neither source freshness,
+    vector contents nor graph edges are verified. Stop other writers before
+    inspecting; there is no global lock.
     """
     root = Path(root)
     findings: list[dict[str, str]] = []
@@ -162,6 +180,8 @@ def inspect_index(root: Path) -> dict[str, Any]:
         "lexical_records": None,
         "vector_chunks": None,
     }
+
+    physical_coverage = inspect_physical_coverage([], None)
 
     def finding(code: str, severity: str) -> None:
         findings.append({"code": code, "severity": severity})
@@ -176,8 +196,13 @@ def inspect_index(root: Path) -> dict[str, Any]:
             "status": status,
             "counts": counts,
             "findings": findings,
-            "scope": "local manifest, publication marker, lexical/vector chunk identities, page document membership and vector dimension",
-            "not_checked": ["source freshness", "lexical page counts or locations", "vector values", "graph content", "model execution"],
+            "scope": "local manifest, publication marker, lexical/vector chunk identities, page document membership, qualified PDF/PPT physical locations and vector dimension",
+            "physical_coverage": physical_coverage,
+            "not_checked": [
+                "source freshness",
+                "unqualified lexical page counts or locations" if physical_coverage["counts"] and physical_coverage["counts"]["qualified_sources"] else "lexical page counts or locations",
+                "semantic extraction completeness", "vector values", "graph content", "model execution",
+            ],
         }
 
     if root.is_symlink() or not root.is_dir():
@@ -221,9 +246,9 @@ def inspect_index(root: Path) -> dict[str, Any]:
     if (root / "graph-invalidated").exists() or any(row.get("graph_pending") or row.get("graph_stale") for row in rows):
         finding("graph_rebuild_required", "dirty")
 
-    lexical = vector = None
+    lexical = vector = lexical_pages = None
     try:
-        counts["lexical_records"], lexical = _lexical(root)
+        counts["lexical_records"], lexical, lexical_pages = _lexical(root)
     except Exception:
         finding("lexical_index_unreadable", "unknown")
     try:
@@ -263,9 +288,19 @@ def inspect_index(root: Path) -> dict[str, Any]:
         if lex_ids is not None and lex_ids != vec_ids:
             finding("lexical_vector_identity_mismatch", "dirty")
 
+    if expected is not None and lexical_pages is not None:
+        physical_coverage = inspect_physical_coverage(rows, lexical_pages)
+
     try:
         if marker != _read(root / "cache-revision", 64) or manifest != _read(root / "manifest.jsonl", MAX_MANIFEST_BYTES):
+            physical_coverage = inspect_physical_coverage([], None)
             finding("publication_changed_during_inspection", "unknown")
     except (OSError, ValueError):
+        physical_coverage = inspect_physical_coverage([], None)
         finding("publication_changed_during_inspection", "unknown")
+    if physical_coverage["status"] == "mismatch":
+        finding("lexical_physical_membership_mismatch", "dirty")
+    coverage_counts = physical_coverage["counts"]
+    if coverage_counts and (coverage_counts["invalid_coverage_sources"] or coverage_counts["unknown_locator_sources"]):
+        finding("lexical_physical_membership_unverified", "unknown")
     return result()
