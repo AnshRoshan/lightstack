@@ -23,11 +23,13 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ..citation_inspection import CitationStale
 from ..config import ServerConfig
+from ..document_collections import MAX_VERSION, CollectionUnavailable
 from ..evidence_packet import MAX_PACKET_REFS, EvidencePacketError
 from ..metadata_filters import MetadataFilter
 from ..publication_guard import CorpusRecoveryRequired
 from ..service import ALL_MODES, LightStack, ServiceBusy
 from ..utils import get_logger
+from .collection_picker import collection_picker_projection
 from .upload_preview import MAX_PREVIEW_FILE_BYTES, preview_staged_upload
 from .upload_staging import UPLOAD_EXTENSIONS, UploadError, UploadStaging
 
@@ -37,8 +39,10 @@ _QUERY_ERROR = "Query failed. Check the local server logs."
 _BUSY_ERROR = "The index is busy. Retry after the current operation finishes."
 _FILTER_ERROR = "Metadata-filtered retrieval unavailable. Narrow the filter or check index readiness."
 _RECOVERY_ERROR = "The indexed corpus needs recovery. Use index-doctor or the read-only recovery plan before querying."
+_COLLECTION_ERROR = "Selected collection unavailable. Refresh and explicitly reselect its current version."
 _QUERY_PUBLIC_ERRORS = {
     "metadata_filter_unavailable": _FILTER_ERROR,
+    "collection_scope_unavailable": _COLLECTION_ERROR,
     "corpus_recovery_required": _RECOVERY_ERROR,
 }
 _PUBLIC_API = frozenset({"/api/docs", "/api/modes"})
@@ -55,6 +59,8 @@ class QueryRequest(BaseModel):
     inspect_citations: bool = False
     record_answer_packet: bool = Field(default=False, strict=True)
     metadata_filter: MetadataFilter | None = None
+    collection_id: Annotated[str, StringConstraints(pattern=r"^col_[0-9a-f]{32}$", min_length=36, max_length=36)] | None = None
+    collection_version: int | None = Field(default=None, strict=True, ge=1, le=MAX_VERSION)
 
 
 IndexPath = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
@@ -233,6 +239,7 @@ def create_app(service: LightStack | None = None) -> FastAPI:
     server = ServerConfig.model_validate(svc.cfg.server.model_dump())
     staging: UploadStaging | None = None
     preview_slots = BoundedSemaphore(2)
+    job_status_slots = BoundedSemaphore(1)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -302,6 +309,52 @@ def create_app(service: LightStack | None = None) -> FastAPI:
             return _error(409, "Indexed source inventory unavailable. Check corpus readiness.")
         except Exception:
             return _error(500, "Indexed source inventory unavailable. Check the local index.")
+        return JSONResponse(report, headers={"Cache-Control": "no-store"})
+
+    def collection_picker_allowed() -> bool:
+        return (
+            server.collection_picker_enabled
+            and svc.cfg.index.document_collections_enabled
+            and bool(server.auth_token and server.auth_token.strip())
+        )
+
+    @app.get("/api/collections")
+    def collection_picker(request: Request) -> JSONResponse:
+        if not collection_picker_allowed():
+            return _error(404, "Collection picker is disabled or requires a configured access token.")
+        if request.query_params:
+            return _error(400, "Collection picker accepts no paths or query parameters.")
+        try:
+            report = collection_picker_projection(svc.list_collections())
+        except ServiceBusy:
+            return _error(409, _BUSY_ERROR)
+        except CollectionUnavailable:
+            return _error(409, _COLLECTION_ERROR)
+        except Exception:
+            return _error(500, "Collection picker unavailable. Check the local index.")
+        return JSONResponse(report, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/ingestion-jobs")
+    def ingestion_job_status(request: Request) -> JSONResponse:
+        from ..ingestion_job_status import JobStatusUnavailable
+        from ..ingestion_jobs import read_redacted_ingestion_jobs
+
+        if not server.ingestion_job_status_enabled:
+            return _error(404, "Recorded ingestion job status is disabled.")
+        if not server.auth_token or not server.auth_token.strip():
+            return _error(403, "Recorded ingestion job status requires a configured access token.")
+        if request.query_params:
+            return _error(400, "Recorded ingestion job status accepts no query parameters.")
+        if not job_status_slots.acquire(blocking=False):
+            return _error(409, "Recorded ingestion job status unavailable. Refresh later.")
+        try:
+            report = read_redacted_ingestion_jobs(svc.root)
+        except JobStatusUnavailable:
+            return _error(409, "Recorded ingestion job status unavailable. Refresh later or inspect the local CLI.")
+        except Exception:
+            return _error(500, "Recorded ingestion job status unavailable. Check the local CLI.")
+        finally:
+            job_status_slots.release()
         return JSONResponse(report, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/index")
@@ -430,13 +483,26 @@ def create_app(service: LightStack | None = None) -> FastAPI:
         if req.metadata_filter is not None and req.mode.lower() not in {"lexical", "vector", "hybrid"}:
             raise HTTPException(422, "Metadata filters require explicit lexical, vector, or hybrid mode.")
 
+        collection_requested = bool({"collection_id", "collection_version"} & req.model_fields_set)
+        if collection_requested:
+            if not collection_picker_allowed():
+                raise HTTPException(404, "Collection queries are disabled or require a configured access token.")
+            if (
+                req.collection_id is None or req.collection_version is None
+                or req.mode.lower() not in {"lexical", "vector", "hybrid"}
+                or req.metadata_filter is not None or req.session_id is not None
+            ):
+                raise HTTPException(422, "An exact collection ID/version and explicit direct mode are required; no other metadata filter or session.")
+
         def sse():
             filter_options = {"metadata_filter": req.metadata_filter} if req.metadata_filter is not None else {}
+            if collection_requested:
+                filter_options.update(collection_id=req.collection_id, collection_version=req.collection_version)
             if req.record_answer_packet:
                 filter_options["record_answer_packet"] = True
             events = svc.stream_query(
                 req.question, mode=req.mode, top_k=req.top_k,
-                use_cache=req.use_cache, session_id=req.session_id,
+                use_cache=False if collection_requested else req.use_cache, session_id=req.session_id,
                 inspect_citations=req.inspect_citations,
                 **filter_options,
             )
@@ -457,6 +523,8 @@ def create_app(service: LightStack | None = None) -> FastAPI:
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
             except ServiceBusy:
                 yield f"data: {json.dumps({'type': 'error', 'message': _BUSY_ERROR})}\n\n"
+            except CollectionUnavailable:
+                yield f"data: {json.dumps({'type': 'error', 'code': 'collection_scope_unavailable', 'message': _COLLECTION_ERROR})}\n\n"
             except Exception:
                 log.exception("query crashed")
                 yield f"data: {json.dumps({'type': 'error', 'message': _QUERY_ERROR})}\n\n"

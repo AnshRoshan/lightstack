@@ -116,6 +116,8 @@ class ServerConfig(BaseModel):
     max_request_bytes: int = Field(default=256 * 1024, ge=1024, le=1024 * 1024)
     uploads_enabled: bool = False
     source_inventory_enabled: bool = False  # authenticated display-only manifest inventory
+    collection_picker_enabled: bool = Field(default=False, strict=True)  # explicit bearer-authenticated Studio scopes
+    ingestion_job_status_enabled: bool = Field(default=False, strict=True)  # explicit bearer-authenticated recorded jobs
     upload_max_file_bytes: int = Field(default=50 * 1024 * 1024, ge=1, le=50 * 1024 * 1024)
     upload_max_total_bytes: int = Field(default=256 * 1024 * 1024, ge=1, le=512 * 1024 * 1024)
     upload_max_files: int = Field(default=64, ge=1, le=64)

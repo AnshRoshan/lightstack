@@ -905,6 +905,39 @@ def indexed_table_stat_command(
     typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
 
 
+@app.command("lookup-quote")
+def lookup_quote_command(
+    document_id: str = typer.Argument(..., help="Exact stored indexed document ID"),
+    quote: str = typer.Argument(..., help="Exact literal Unicode quote (no normalization)"),
+    revision: str = typer.Option(..., "--revision", help="Explicit committed ready publication revision"),
+    record_kind: str = typer.Option(..., "--kind", help="Explicit chunk | page stored record kind"),
+    context_chars: int = typer.Option(80, "--context-chars", min=0, max=128),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Locate every exact quote in bounded stored records, without source/model access."""
+    from .as_of_query import _committed_manifest
+    from .config import load_config
+    from .indexed_quote import QuoteUnavailable, lookup_indexed_quote
+    from .service import LightStack
+
+    try:
+        cfg = load_config(_effective_config(config))
+        ready, _ = _committed_manifest(cfg.resolved_root())
+        if ready != revision:
+            raise QuoteUnavailable("selected indexed quote revision is stale")
+        result = lookup_indexed_quote(
+            LightStack(cfg), document_id, quote, expected_revision=revision,
+            record_kind=record_kind, context_chars=context_chars,
+        )
+    except QuoteUnavailable as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from None
+    except Exception:
+        typer.echo("exact indexed quote lookup is unavailable", err=True)
+        raise typer.Exit(2) from None
+    typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+
+
 @app.command("compare")
 def compare(
     old: Path = typer.Argument(..., help="Original local UTF-8 text file"),

@@ -102,6 +102,8 @@ server:
   max_request_bytes: 262144 # JSON request body limit
   uploads_enabled: false    # staged local files; explicit indexing requires runtime.offline: true
   source_inventory_enabled: false  # authenticated manifest-only source picker; manual refresh
+  collection_picker_enabled: false  # requires index.document_collections_enabled and a configured bearer token
+  ingestion_job_status_enabled: false  # explicit read-only recorded jobs; configured bearer token required
   upload_max_file_bytes: 52428800
   upload_max_total_bytes: 268435456
   upload_max_files: 64

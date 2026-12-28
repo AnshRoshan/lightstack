@@ -128,3 +128,24 @@ def test_cli_synthetic_is_explicit_and_failure_is_not_a_pass(tmp_path, monkeypat
     assert invoked == [1]
     assert "private error contents" not in output
     assert json.loads(output)["synthetic"]["status"] == "failed"
+
+
+def test_offline_starter_is_explicit_local_no_cloud_fallback(monkeypatch):
+    from pathlib import Path
+
+    from lightstack.config import load_config
+
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-not-a-real-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-not-a-real-key")
+    monkeypatch.delenv("LIGHTSTACK_AUTH_TOKEN", raising=False)
+    cfg = load_config(Path(__file__).parents[1] / "config.offline.example.yaml").resolve_providers()
+    assert cfg.mode == "local" and cfg.runtime.offline
+    assert cfg.embedding.provider == "openai-compatible" and cfg.llm.provider == "ollama"
+    assert cfg.embedding.base_url == cfg.llm.base_url == "http://127.0.0.1:11434/v1"
+    assert cfg.embedding.api_key_env == "LIGHTSTACK_LOCAL_EMBEDDING_KEY"
+    assert cfg.rerank.provider == "none" and not cfg.graph.enabled
+    assert not cfg.cache.enabled and not cfg.generation.trace_enabled
+    assert cfg.index.root == ".lightstack-offline" and not cfg.databases
+    assert cfg.server.host == "127.0.0.1" and cfg.server.auth_token is None
+    assert not cfg.server.uploads_enabled and not cfg.server.collection_picker_enabled
+    assert not cfg.server.ingestion_job_status_enabled

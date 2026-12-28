@@ -21,16 +21,17 @@ class Node {
  insertAdjacentHTML(_,s){this._html+=s}
  querySelector(s){if(s==='.bubble'){if(!this.bubble){this.bubble=new Node('bubble');bubbles.push(this.bubble)}return this.bubble} if(s==='.trace:last-of-type')return this.children.filter(x=>x.className==='trace').at(-1)||null;return null}
 }
-const map={};const bubbles=[];for(const s of ['#messages','#srcList','#mode','#status','#sysInfo','#modeDesc','#ask','#q','#send','#btnIndex','#idxLog','#idxPaths','#idxRecursive','#idxEnrich','#idxGraph','#btnCrawl','#crawlLog','#crawlUrl','#crawlDepth','#crawlMax','#citationInspector','#citationHeading','#citationDetail','#citationBack','#packetSelection','#packetToggle','#packetExport','#packetMessage','#packetIncludeAnswer','#recordAnswerPacket','#uploadFiles','#uploadAvailability','#uploadDrop','#uploadSelected','#uploadQueue','#uploadPreview','#uploadLog','#stageUploads','#indexUploads','#metadataFilters','#filterSummary','#filterError','#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel','#sourceInventoryPicker','#sourceInventoryStatus','#refreshSourceInventory','#addInventorySource'])map[s]=new Node(s);
+const map={};const bubbles=[];for(const s of ['#messages','#srcList','#mode','#status','#sysInfo','#modeDesc','#ask','#q','#send','#btnIndex','#idxLog','#idxPaths','#idxRecursive','#idxEnrich','#idxGraph','#btnCrawl','#crawlLog','#crawlUrl','#crawlDepth','#crawlMax','#citationInspector','#citationHeading','#citationDetail','#citationBack','#packetSelection','#packetToggle','#packetExport','#packetMessage','#packetIncludeAnswer','#recordAnswerPacket','#uploadFiles','#uploadAvailability','#uploadDrop','#uploadSelected','#uploadQueue','#uploadPreview','#uploadLog','#stageUploads','#indexUploads','#metadataFilters','#filterSummary','#filterError','#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel','#sourceInventoryPicker','#sourceInventoryStatus','#refreshSourceInventory','#addInventorySource','#collectionFilters','#collectionSummary','#collectionPicker','#refreshCollections','#activateCollection','#clearCollection','#collectionInventoryStatus','#activeCollectionStatus','#collectionError','#refreshRecordedJobs','#recordedJobsStatus','#recordedJobsList'])map[s]=new Node(s);
+map['#collectionPicker'].value='';
 for(const s of ['#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel'])map[s].value='';
 const document={body:new Node('body'),querySelector:s=>map[s]||new Node(s),querySelectorAll:()=>[],createElement:()=>new Node(),createTextNode:s=>{const n=new Node('text');n.textContent=s;return n},getElementById:()=>null};
 const storage=new Map();const localStorage={getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)};
 const context={document,localStorage,crypto:{randomUUID:()=> 'session',subtle:webcrypto.subtle},fetch:(...a)=>{calls.push(a);return fetchImpl(...a)},prompt:s=>{prompts.push(s);return 'TEST-TOKEN'},TextDecoder,TextEncoder,Blob,Uint8Array,URL:{createObjectURL:blob=>{const url='blob:local-'+(downloads.length+1);blobs.set(url,blob);return url},revokeObjectURL:url=>blobs.delete(url)},setTimeout:fn=>fn(),JSON,Number,String,Array,Object,Error,console};context.globalThis=context;
-vm.runInNewContext(js+'\nglobalThis.api={ask,boot,authorizedFetch,renderSources,refreshUploads,readMetadataFilter,refreshSourceInventory,inspectCitation};',context);
+vm.runInNewContext(js+'\nglobalThis.api={ask,boot,authorizedFetch,renderSources,refreshUploads,readMetadataFilter,refreshSourceInventory,inspectCitation,readCollectionScope,refreshCollections,refreshRecordedJobs,validRecordedJobs};',context);
 const response=(status,contentType='application/json',body='')=>({status,ok:status>=200&&status<300,headers:{get:()=>contentType},body:contentType.startsWith('text/event-stream')?{getReader:()=>{let sent=false;return {read:async()=>{if(sent)return {done:true};sent=true;return {done:false,value:new TextEncoder().encode(body)}}}}}:null,json:async()=>JSON.parse(body||'{}')});
 (async()=>{
  let statusCalls=0;fetchImpl=async(path,opts)=>{if(path==='/api/modes')return response(200,'application/json',JSON.stringify([{id:'auto',description:'auto'}]));if(path==='/api/status'){statusCalls++;if(statusCalls===1)return response(401);assert.equal(opts.headers.Authorization,'Bearer TEST-TOKEN');return response(200,'application/json',JSON.stringify({mode:'<img>',llm:{provider:'p',model:'m'},vector_chunks:2}))}throw Error(path)};
- await context.api.boot();assert.ok(!calls.some(([url])=>url==='/api/sources'));assert.equal(statusCalls,2);assert.equal(prompts.length,1);assert.ok(map['#status'].textContent.includes('<img>'));assert.equal(map['#status'].setHTML,0);assert.equal(map['#sysInfo'].setHTML,0);
+ await context.api.boot();assert.ok(!calls.some(([url])=>['/api/sources','/api/collections','/api/ingestion-jobs'].includes(url)));assert.equal(statusCalls,2);assert.equal(prompts.length,1);assert.ok(map['#status'].textContent.includes('<img>'));assert.equal(map['#status'].setHTML,0);assert.equal(map['#sysInfo'].setHTML,0);
  const event=(x)=>'data: '+JSON.stringify(x)+'\n\n';
  fetchImpl=async(path,opts)=>{assert.equal(path,'/api/query');assert.equal(opts.headers.Authorization,'Bearer TEST-TOKEN');return response(200,'text/event-stream; charset=utf-8',event({type:'answer',delta:'draft'})+event({type:'done',answer:'final safe',citations:[{ref_id:'S1',title:'<script>oops</script>',source:'src',snippet:'safe'}]})+event({type:'answer',delta:'evil later'}))};
  await context.api.ask('q');assert.equal(bubbles.at(-1).textContent,'final safe');assert.equal(map['#srcList'].children.length,1);assert.equal(map['#srcList'].children[0].children[0].children[1].textContent,'<script>oops</script>');
@@ -282,6 +283,92 @@ const response=(status,contentType='application/json',body='')=>({status,ok:stat
  await context.api.refreshSourceInventory();
  assert.equal(map['#sourceInventoryPicker'].children.length,1);
  assert.ok(map['#sourceInventoryStatus'].textContent.includes('unavailable'));
+
+
+ // Explicit collection picker never defaults, broadens, uses history or activates stale rows.
+ for (const field of ['#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel']) map[field].value='';
+ const id='col_'+'a'.repeat(32),other='col_'+'b'.repeat(32);
+ const collectionReport={scope:'local_collection_manifest_only_not_acl',collection_count:2,collections:[
+   {collection_id:id,name:'Review scope',version:1,source_count:1,missing_source_count:0,membership_status:'manifest_ready'},
+   {collection_id:other,name:'Stale scope',version:2,source_count:2,missing_source_count:1,membership_status:'stale'}
+ ]};
+ let beforeCollections=calls.length;
+ fetchImpl=async(url,opts)=>{assert.equal(url,'/api/collections');assert.equal(opts.headers.Authorization,'Bearer TEST-TOKEN');return response(200,'application/json',JSON.stringify(collectionReport))};
+ await map['#refreshCollections'].listeners.click();
+ assert.equal(calls.length,beforeCollections+1);
+ assert.equal(context.api.readCollectionScope(),null);
+ assert.equal(map['#collectionPicker'].children[2].disabled,true);
+ map['#collectionPicker'].value=other;map['#collectionPicker'].listeners.change();map['#activateCollection'].listeners.click();
+ assert.equal(context.api.readCollectionScope(),null);
+ map['#collectionPicker'].value=id;map['#collectionPicker'].listeners.change();map['#activateCollection'].listeners.click();
+ map['#mode'].value='lexical';
+ assert.equal(context.api.readCollectionScope().collection_version,1);
+ assert.equal(calls.length,beforeCollections+1);
+ assert.equal(map['#activeCollectionStatus'].setHTML,0);
+ fetchImpl=async(url,opts)=>{
+   assert.equal(url,'/api/query');
+   const body=JSON.parse(opts.body);
+   assert.equal(body.collection_id,id);assert.equal(body.collection_version,1);assert.equal(body.use_cache,false);
+   assert.ok(!Object.hasOwn(body,'session_id'));assert.ok(!Object.hasOwn(body,'metadata_filter'));
+   return response(200,'text/event-stream',event({type:'error',code:'collection_scope_unavailable',message:'unsafe'}));
+ };
+ map['#q'].value='scoped question';
+ await map['#ask'].listeners.submit({preventDefault(){}});
+ assert.ok(bubbles.at(-1).textContent.includes('Selected collection unavailable'));
+ assert.throws(()=>context.api.readCollectionScope(),/reselect/);
+ beforeCollections=calls.length;
+ map['#q'].value='cannot broaden';
+ await map['#ask'].listeners.submit({preventDefault(){}});
+ assert.equal(calls.length,beforeCollections);assert.equal(map['#q'].value,'cannot broaden');
+ map['#activateCollection'].listeners.click();
+ assert.throws(()=>context.api.readCollectionScope(),/reselect/);
+ const currentReport={...collectionReport,collections:[{...collectionReport.collections[0],version:3},collectionReport.collections[1]]};
+ fetchImpl=async()=>response(200,'application/json',JSON.stringify(currentReport));
+ await context.api.refreshCollections();
+ assert.throws(()=>context.api.readCollectionScope(),/reselect/);
+ map['#collectionPicker'].value=id;map['#collectionPicker'].listeners.change();map['#activateCollection'].listeners.click();
+ assert.equal(context.api.readCollectionScope().collection_version,3);
+ map['#filterDocs'].value='doc-C';assert.throws(()=>context.api.readCollectionScope(context.api.readMetadataFilter()),/combined/);
+ map['#filterDocs'].value='';map['#mode'].value='auto';assert.throws(()=>context.api.readCollectionScope(),/explicit/);
+ map['#mode'].value='lexical';
+ let releaseCollections;
+ fetchImpl=async()=>new Promise(resolve=>{releaseCollections=resolve});
+ const pendingCollections=context.api.refreshCollections();
+ fetchImpl=async()=>response(404);
+ await context.api.refreshCollections();
+ releaseCollections(response(200,'application/json',JSON.stringify(currentReport)));
+ await pendingCollections;
+ assert.equal(map['#collectionPicker'].children.length,1);
+ assert.throws(()=>context.api.readCollectionScope(),/reselect/);
+ map['#clearCollection'].listeners.click();
+ assert.equal(context.api.readCollectionScope(),null);
+ fetchImpl=async(url,opts)=>{const body=JSON.parse(opts.body);assert.equal(body.session_id,'session');assert.ok(!Object.hasOwn(body,'collection_id'));return response(200,'text/event-stream',event({type:'done',answer:'unscoped now',citations:[]}))};
+ map['#q'].value='explicit unscoped'; await map['#ask'].listeners.submit({preventDefault(){}});
+ assert.equal(bubbles.at(-1).textContent,'unscoped now');
+
+ // Recorded jobs appear only on explicit refresh, never mutate or claim liveness.
+ const recorded={kind:'lightstack-recorded-ingestion-jobs/v1',status:'recorded',jobs:[
+   {job_id:'1'.repeat(32),recorded_state:'running',publication_review_pending:true,
+    progress:{total:2,terminal:1,queued:0,running:1,succeeded:1,failed:0,interrupted:0,cancelled:0}}
+ ],counts:{jobs:1,selected_files:2,publication_reviews_pending:1,queued:0,running:1,succeeded:0,failed:0,interrupted:0,cancelled:0},
+ scope:'Recorded local state, not readiness',current_index_ready:null,executor_liveness_verified:false};
+ const jobsBefore=calls.length;
+ fetchImpl=async(url,opts)=>{assert.equal(url,'/api/ingestion-jobs');assert.equal(opts.headers.Authorization,'Bearer TEST-TOKEN');assert.ok(!opts.method||opts.method==='GET');return response(200,'application/json',JSON.stringify(recorded));};
+ await map['#refreshRecordedJobs'].listeners.click();
+ assert.equal(calls.length,jobsBefore+1);assert.equal(map['#recordedJobsList'].children.length,1);
+ const jobRow=map['#recordedJobsList'].children[0];
+ assert.ok(jobRow.textContent.includes('liveness unverified'));assert.ok(jobRow.textContent.includes('publication review pending'));assert.equal(jobRow.setHTML,0);
+ fetchImpl=async()=>response(200,'application/json',JSON.stringify({...recorded,jobs:[{...recorded.jobs[0],source_path:'/private'}]}));
+ await context.api.refreshRecordedJobs();
+ assert.equal(map['#recordedJobsList'].children.length,0);assert.ok(map['#recordedJobsStatus'].textContent.includes('unavailable'));
+ let releaseJobs;
+ fetchImpl=async()=>new Promise(resolve=>{releaseJobs=resolve});
+ const pendingJobs=context.api.refreshRecordedJobs();
+ fetchImpl=async()=>response(403);
+ await context.api.refreshRecordedJobs();
+ releaseJobs(response(200,'application/json',JSON.stringify(recorded)));
+ await pendingJobs;
+ assert.equal(map['#recordedJobsList'].children.length,0);assert.ok(map['#recordedJobsStatus'].textContent.includes('token'));
 
  fetchImpl=async()=>response(500,'application/json','{"detail":"SECRET"}');await context.api.ask('q2');assert.equal(bubbles.at(-1).textContent,'Query unavailable. Check the local server logs.');assert.equal(map['#srcList'].children.length,0);
  fetchImpl=async()=>response(200,'text/event-stream',event({type:'error',message:'SECRET'}));await context.api.ask('q3');assert.equal(bubbles.at(-1).textContent,'Query failed. Check the local server logs.');
