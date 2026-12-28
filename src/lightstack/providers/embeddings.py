@@ -59,7 +59,8 @@ class SentenceTransformerEmbeddings(EmbeddingProvider):
                 from sentence_transformers import SentenceTransformer
             except ImportError as e:
                 raise ProviderError(
-                    f"sentence-transformers not available ({e}); install with: pip install torch sentence-transformers"
+                    "Local embeddings unavailable; run 'uv sync --locked --extra local' "
+                    "in the LightStack checkout or configure a local OpenAI-compatible embedding endpoint"
                 ) from e
             device = "cuda" if torch.cuda.is_available() else "cpu"
             log.info("loading embedding model %s on %s …", self.model_name, device)

@@ -8,13 +8,14 @@ in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — read that first.
 ```bash
 git clone https://github.com/AnshRoshan/lightstack.git
 cd lightstack
-uv sync --extra dev
-uv run pytest tests/ -q     # must be all green before any PR
-uv run ruff check src/ tests/
+uv sync --locked --extra dev
+uv run --no-sync pytest tests/ -q     # must be all green before any PR
+uv run --no-sync ruff check src/ tests/
 ```
 
 Tests are hermetic (fake embeddings/LLM, no network, no model downloads) — keep
-them that way. Add tests for every behavior change.
+them that way. The `local` and `documents` extras are not required for this
+suite. Add tests for every behavior change.
 
 ## Ground rules
 

@@ -61,11 +61,12 @@ your files
 ### Step 1 — Parse (`ingestion/parsers.py`)
 Every file becomes one `Document`: `{id, source path, title, full text}`.
 
-- **PDF, Word, PowerPoint, Excel, scanned images** → parsed by **Docling** (an IBM open-source library that understands page layout, tables, and can read text out of images via OCR — Optical Character Recognition, i.e., reading letters from pictures).
+- **PDF text and Excel (`.xlsx`)** → native parsers preserve page numbers and sheet/row/cell ranges. Image-only PDF pages are reported, not OCR'd.
+- **Word (`.docx`), PowerPoint (`.pptx`) and supported image files** → optional Docling conversion (`uv sync --locked --extra documents`) with separately provisioned resources as needed. These sources are file-level only.
 - **Markdown, TXT, logs** → read as-is.
 - **Code files** → wrapped in a code block labeled with the file name.
 - **HTML** → main content extracted with trafilatura (drops menus/ads).
-- **CSV** → header + sample rows turned into text.
+- **CSV** → complete bounded UTF-8 records with logical record numbers.
 - **Web pages** (`lightstack crawl URL`) → fetched politely (checks robots.txt — the website's permission file), cleaned to main text.
 
 Files already indexed and unchanged are **skipped** (we keep a manifest — a record book listing each file's content fingerprint, called a hash: a short unique code computed from the text; change one letter and the code changes).
@@ -225,9 +226,15 @@ src/lightstack/
 ## Part 5: How to verify it all works
 
 ```powershell
-uv sync --extra dev
-uv run pytest tests/ -q          # offline core regression suite
-uv run lightstack status           # see store counts
-uv run lightstack index ./examples/sample_docs --no-graph
-uv run lightstack serve            # open http://127.0.0.1:8000
+uv sync --locked --extra dev
+uv run --no-sync pytest tests/ -q   # offline core regression suite
+uv run --no-sync lightstack status  # see store counts
+```
+
+For a real local-model run, first provision the model resources and configure `mode: local` in `lightstack.yaml`, then:
+
+```powershell
+uv sync --locked --extra local
+uv run --no-sync lightstack index ./examples/sample_docs --no-graph
+uv run --no-sync lightstack serve   # open http://127.0.0.1:8000
 ```

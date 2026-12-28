@@ -14,9 +14,12 @@ def format_local_context(neighborhood: dict) -> str:
     seeds = {s["id"] for s in neighborhood.get("seeds", [])}
     entities = neighborhood.get("entities", [])
     names = {e["id"]: e["name"] for e in entities}
-    for e in entities[:30]:
-        mark = "*" if e["id"] in seeds else ""
-        lines.append(f"ENTITY{mark}: {e['name']} [{e['type']}] — {truncate(e['description'], 220)}")
+    # Keep query anchors and the highest-ranked relationships visible before
+    # incidental neighbor descriptions can consume the model's context budget.
+    anchor_entities = [e for e in entities if e["id"] in seeds][:8]
+    anchor_ids = {e["id"] for e in anchor_entities}
+    for e in anchor_entities:
+        lines.append(f"ENTITY*: {e['name']} [{e['type']}] — {truncate(e['description'], 220)}")
     seen_rel: set[tuple] = set()
     for r in neighborhood.get("relations", []):
         key = (r["src"], r["rel"], r["dst"])
@@ -28,6 +31,10 @@ def format_local_context(neighborhood: dict) -> str:
         lines.append(f"RELATION: {src} -[{r['rel']}]-> {dst}{desc}")
         if len(seen_rel) == 40:
             break
+    remaining = [e for e in entities if e["id"] not in anchor_ids]
+    for e in remaining[: 30 - len(anchor_entities)]:
+        mark = "*" if e["id"] in seeds else ""
+        lines.append(f"ENTITY{mark}: {e['name']} [{e['type']}] — {truncate(e['description'], 220)}")
     return "\n".join(lines)
 
 

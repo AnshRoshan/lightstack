@@ -1,4 +1,4 @@
-"""Semantic response cache: near-duplicate questions answered from a vector cache.
+"""In-process retrieval evidence and persistent semantic answer caches.
 
 Design (per production practice, e.g. Higress 2026):
 - store question embedding + full answer payload in LanceDB
@@ -16,6 +16,8 @@ import os
 import re
 import tempfile
 import uuid
+from collections import OrderedDict
+from dataclasses import asdict
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -24,6 +26,7 @@ import numpy as np
 
 from .provenance import normalize_locator
 from .providers.embeddings import EmbeddingProvider
+from .types import RetrievedItem
 from .utils import get_logger, now_iso
 
 log = get_logger("lightstack.cache")
@@ -78,6 +81,81 @@ def corpus_cache_revision(root: Path) -> str | None:
         return f"{revision}:{digest}" if revision == after else None
     except (OSError, UnicodeError):
         return None
+
+
+def ready_corpus_revision(root: Path) -> str | None:
+    """Read the current direct-index generation, never accepting legacy or dirty roots."""
+    try:
+        with (Path(root) / "cache-revision").open(encoding="ascii") as stream:
+            marker = stream.read(39)
+        return marker if re.fullmatch(r"ready:[0-9a-f]{32}", marker) else None
+    except (OSError, UnicodeError):
+        return None
+
+
+class RetrievalEvidenceCache:
+    """Store detached retrieval snapshots, bounded by entry count and serialized bytes."""
+
+    def __init__(self, max_entries: int, max_bytes: int):
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._entries: OrderedDict[str, bytes] = OrderedDict()
+        self._bytes = 0
+        self._lock = Lock()
+
+    def snapshot(self, key: str, items: list[RetrievedItem]) -> bytes | None:
+        """Prepare an immutable candidate without admitting it to the cache."""
+        if not items:
+            return None
+        remaining = self._max_bytes - len(key)
+        data = bytearray(b"[")
+        try:
+            for index, item in enumerate(items):
+                raw = asdict(item)
+                raw["locator"] = normalize_locator(raw["locator"])
+                # An oversized item cannot fit even before JSON's string escaping.
+                if any(isinstance(value, str) and len(value) > remaining for value in raw.values()):
+                    return None
+                encoded = json.dumps(raw, separators=(",", ":"), allow_nan=False).encode("ascii")
+                if len(data) + len(encoded) + bool(index) + 1 > remaining:
+                    return None
+                if index:
+                    data.extend(b",")
+                data.extend(encoded)
+        except (TypeError, ValueError, RecursionError):
+            return None
+        data.extend(b"]")
+        return bytes(data)
+
+    def lookup(self, key: str) -> list[RetrievedItem] | None:
+        with self._lock:
+            payload = self._entries.get(key)
+            if payload is None:
+                return None
+            self._entries.move_to_end(key)
+        # Decode fresh objects (including locators) for every request.
+        return [RetrievedItem(**row) for row in json.loads(payload)]
+
+    def store(self, key: str, snapshot: bytes) -> None:
+        size = len(key) + len(snapshot)
+        if size > self._max_bytes:
+            return
+        with self._lock:
+            previous = self._entries.pop(key, None)
+            if previous is not None:
+                self._bytes -= len(key) + len(previous)
+            while self._entries and (
+                len(self._entries) >= self._max_entries or self._bytes + size > self._max_bytes
+            ):
+                old_key, old_payload = self._entries.popitem(last=False)
+                self._bytes -= len(old_key) + len(old_payload)
+            self._entries[key] = snapshot
+            self._bytes += size
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._bytes = 0
 
 
 class SemanticCache:

@@ -67,21 +67,48 @@ A semantic cache hit is scoped to the current persisted corpus revision, retriev
 ```powershell
 git clone https://github.com/AnshRoshan/lightstack.git
 cd lightstack
-uv sync                      # everything: docling, lancedb, tantivy, embeddings
-uv sync --extra neo4j        # only if you want Neo4j instead of the built-in graph
+uv sync --locked             # core: native parsers, indexes, API, CLI and Studio
 ```
+
+Core does not install PyTorch, CUDA wheels, sentence-transformers or Docling. Add only the capabilities you need:
+
+| Extra | Adds |
+|---|---|
+| `local` | in-process sentence-transformer embeddings and cross-encoder reranking |
+| `documents` | optional Docling conversion for Word, PowerPoint and supported image files; does not enable OCR for native PDFs |
+| `neo4j` | driver for the optional Neo4j graph backend; SQLite is built in |
+| `all` | all three runtime extras (not developer tools) |
+
+For example, `uv sync --locked --extra local --extra documents` selects both model and document runtimes. Include every desired extra when re-syncing; `uv sync` otherwise removes unselected extras. The `local` and `documents` extras can still pull large PyTorch/CUDA dependencies on Linux; model and parser resources are separate from installation.
 
 Pick a mode in `lightstack.yaml` (copy from `config.example.yaml`):
 
-- `local` — can run offline after model setup. Needs [Ollama](https://ollama.com) running for the answering LLM.
-- `hybrid` — local search/indexing, cloud LLM for answers (`OPENAI_API_KEY` or `ANTHROPIC_API_KEY`). Best quality/cost balance.
-- `cloud` — everything via API.
+- `local` — run `uv sync --locked --extra local` for the default in-process model configuration, or use the core-only configuration below. Answers use [Ollama](https://ollama.com) by default. Set `mode: local` explicitly before offline use.
+- `hybrid` — the default configuration uses local embeddings/reranking (`--extra local`) and can send answer context to a configured cloud LLM (`OPENAI_API_KEY` or `ANTHROPIC_API_KEY`).
+- `cloud` — model calls use external APIs; indexing stays local. The default cloud model configuration uses the core install.
+
+For **core-only local operation**, point both model clients at your local Ollama server and explicitly disable in-process reranking. Replace the model names with ones already installed in Ollama and keep the endpoint on your machine:
+
+```yaml
+mode: local
+embedding:
+  provider: openai-compatible
+  base_url: http://127.0.0.1:11434/v1
+  model: your-installed-embedding-model
+  api_key_env: LIGHTSTACK_LOCAL_EMBEDDING_KEY
+llm:
+  provider: ollama
+  base_url: http://127.0.0.1:11434/v1
+  model: your-installed-chat-model
+rerank:
+  provider: none
+```
 
 Any OpenAI-compatible server (vLLM, LM Studio, Ollama `/v1`) works via `llm.base_url`.
 
 ## Use
 
-This is v0.1.0 development source, not a published PyPI package. Run commands from a cloned and synchronized checkout.
+This is v0.1.0 development source, not a published PyPI package. Run commands from the synchronized checkout with `.venv` activated, or prefix each `lightstack` command with `uv run --no-sync`.
 
 ```powershell
 lightstack index ./docs --no-graph       # ordinary lexical/vector indexing, no answering LLM
@@ -118,8 +145,8 @@ Native PDF page text, complete bounded UTF-8 CSV records (header included in rec
 ## Run the tests
 
 ```powershell
-uv sync --extra dev
-uv run pytest tests/ -q     # run the current hermetic test suite
+uv sync --locked --extra dev
+uv run --no-sync pytest tests/ -q     # hermetic suite; no model or document extras needed
 ```
 
 Covers: chunker, parsers, crawler extraction, lexical store, vector store, graph store round-trips, entity extraction + caching, communities, graph search, agent loop (tool calls, streaming, step budget, error surfacing), tool executor + citation registry, evidence grader, query decomposition, semantic cache (hit/miss/uncertainty/mode-scoping), config resolution, enricher caching, full ingestion pipeline (index → skip unchanged → re-index on change → reset), web API (status, SSE query stream, indexing endpoint, UI serving).
@@ -136,10 +163,12 @@ Local queries return a terminal answer and checked citation references; unqualif
 # Set a unique local bearer token before starting the container.
 # Supply your own secret with LIGHTSTACK_AUTH_TOKEN in your environment.
 docker compose up --build  # Studio on http://127.0.0.1:8000
-# For the optional Neo4j profile, also set a unique NEO4J_PASSWORD,
-# configure graph.backend and graph.uri, and use the same password in LightStack.
-docker compose --profile neo4j up
+# Or opt into an image with selected extras:
+docker compose build --build-arg LIGHTSTACK_EXTRAS="local documents" lightstack
+docker compose up --no-build
 ```
+
+The default image contains the core runtime only. Mount your edited configuration at `/app/lightstack.yaml` (read-only) in a Compose override before indexing or querying. Model endpoints must be reachable from inside the container; the container's `127.0.0.1` is not the host. To use the bundled Neo4j service, include `neo4j` in `LIGHTSTACK_EXTRAS`, set a unique `NEO4J_PASSWORD`, set `graph.backend: neo4j` and `graph.uri: bolt://neo4j:7687` in the mounted configuration, then use `docker compose --profile neo4j up --no-build`.
 
 Compose publishes ports to loopback only. A configured bearer is required for operational endpoints even on loopback. A token is mandatory for remote, container, and reverse-proxy use; use TLS for remote access. Same-origin Studio needs no CORS configuration. If you explicitly intend to allow another browser origin, set its exact origin in `server.cors_origins` and authenticate every operational request. The optional hosted website does not get automatic access to the local server. Website crawling is an explicit network operation for a trusted operator, not a hardened general-purpose fetch proxy.
 

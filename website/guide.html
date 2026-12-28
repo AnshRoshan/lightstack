@@ -38,16 +38,12 @@
 
 <section class="block" id="install">
   <div class="sec-head"><h2>Install</h2><span class="sec-ref">G1 · INSTALL</span></div>
-  <div class="codebox"><div class="cb-head">terminal</div><pre><span class="cm"># recommended: uv</span>
-uv sync
+  <div class="codebox"><div class="cb-head">terminal</div><pre><span class="cm"># from the source checkout: core without PyTorch or Docling</span>
+uv sync --locked
 
-<span class="cm"># or pip</span>
-uv sync
-
-<span class="cm"># optional extras</span>
-uv sync --extra neo4j   <span class="cm"># Neo4j graph backend driver</span>
-uv sync --extra dev     <span class="cm"># pytest + ruff for contributors</span></pre></div>
-  <p class="body">Pick a stack mode by copying <code>config.example.yaml</code> → <code>lightstack.yaml</code>: <b>local</b> (needs Ollama running), <b>hybrid</b> (local search + cloud LLM via <code>OPENAI_API_KEY</code>/<code>ANTHROPIC_API_KEY</code>) or <b>cloud</b>. Any OpenAI-compatible server (vLLM, LM Studio) works through <code>llm.base_url</code>.</p>
+<span class="cm"># or add in-process models and optional rich documents</span>
+uv sync --locked --extra local --extra documents</pre></div>
+  <p class="body">Copy <code>config.example.yaml</code> to <code>lightstack.yaml</code>. The default model settings for <b>local</b> and <b>hybrid</b> use the <code>local</code> extra. For a core-only local setup, configure an OpenAI-compatible local embedding endpoint and set <code>rerank.provider</code> to <code>none</code>. The <b>cloud</b> preset uses external model APIs. Add <code>--extra neo4j</code> for Neo4j or <code>--extra dev</code> for developer tools, keeping any other extras you want in the same sync command. Run commands in the activated environment or prefix them with <code>uv run --no-sync</code>.</p>
 </section>
 
 <section class="block" id="cli">

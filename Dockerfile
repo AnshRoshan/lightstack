@@ -8,7 +8,16 @@ ENV UV_COMPILE_BYTECODE=1 \
 
 COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src
-RUN uv sync --frozen --no-dev --compile-bytecode
+ARG LIGHTSTACK_EXTRAS=""
+RUN set -efu; \
+    set --; \
+    for extra in $LIGHTSTACK_EXTRAS; do \
+      case "$extra" in \
+        local|documents|neo4j|all) set -- "$@" --extra "$extra" ;; \
+        *) echo "Unknown LightStack runtime extra: $extra" >&2; exit 2 ;; \
+      esac; \
+    done; \
+    uv sync --frozen --no-dev --compile-bytecode "$@"
 
 # indexes, caches and HF model weights live on volumes
 VOLUME ["/app/.lightstack", "/root/.cache"]

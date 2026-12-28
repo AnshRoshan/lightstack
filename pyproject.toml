@@ -49,14 +49,14 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "openpyxl>=3.1.5",
     "pypdfium2>=5.13.0",
-    "docling>=2.5",
-    "sentence-transformers>=3.0",
 ]
 
 [project.optional-dependencies]
+local = ["sentence-transformers>=3.0"]
+documents = ["docling>=2.5"]
 neo4j = ["neo4j>=5.20"]
 dev = ["pytest>=8.2", "ruff>=0.5", "mypy>=1.10"]
-all = ["neo4j>=5.20"]
+all = ["docling>=2.5", "sentence-transformers>=3.0", "neo4j>=5.20"]
 
 [project.urls]
 Homepage = "https://github.com/AnshRoshan/lightstack"

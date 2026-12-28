@@ -155,9 +155,10 @@
     <h4>Run the local workspace</h4>
     <div class="setup-pre">git clone https://github.com/AnshRoshan/lightstack.git
 cd lightstack
-uv sync
-uv run lightstack serve</div>
-    <p>Open <a href="http://127.0.0.1:8000">http://127.0.0.1:8000</a>. Configure local model resources before going offline.</p>
+uv sync --locked --extra local
+# Copy config.example.yaml to lightstack.yaml and set mode: local.
+uv run --no-sync lightstack serve</div>
+    <p>Open <a href="http://127.0.0.1:8000">http://127.0.0.1:8000</a>. Provision the local models and start Ollama before using the app offline.</p>
   </div>
 </div></section>
 
@@ -168,13 +169,14 @@ uv run lightstack serve</div>
     <div class="codebox reveal">
       <div class="cb-head"><i style="background:#b3372c"></i><i style="background:#9a6b16"></i><i style="background:#1e7a4e"></i>&nbsp;terminal</div>
 <pre><span class="cm"># from the cloned repository</span>
-uv sync
+uv sync --locked --extra local
+<span class="cm"># configure mode: local and provision your local models</span>
 
 <span class="cm"># index a folder of documents</span>
-lightstack index ./docs
+uv run --no-sync lightstack index ./docs --no-graph
 
-<span class="cm"># ask — or `lightstack serve` for the console</span>
-lightstack query <span class="st">"how does fusion rank results?"</span></pre>
+<span class="cm"># ask a question</span>
+uv run --no-sync lightstack query <span class="st">"how does fusion rank results?"</span></pre>
     </div>
     <div class="codebox reveal">
       <div class="cb-head"><i style="background:#b3372c"></i><i style="background:#9a6b16"></i><i style="background:#1e7a4e"></i>&nbsp;python</div>
