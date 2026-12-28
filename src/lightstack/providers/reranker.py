@@ -9,6 +9,7 @@ from math import isfinite
 from typing import Any, TypeVar
 
 from ..errors import ProviderError
+from ..runtime_policy import local_model_directory
 from ..utils import get_logger
 
 log = get_logger("lightstack.rerank")
@@ -41,19 +42,22 @@ class NoopReranker(Reranker):
 class CrossEncoderReranker(Reranker):
     name = "cross-encoder"
 
-    def __init__(self, model_name: str):
+    def __init__(self, model_name: str, *, offline: bool = False):
         self.model_name = model_name
+        self.offline = offline
         self._model = None
 
     def _ensure(self):
         if self._model is None:
+            model = str(local_model_directory(self.model_name)) if self.offline else self.model_name
             try:
                 from sentence_transformers import CrossEncoder
             except ImportError as e:
                 raise _CrossEncoderUnavailable(_CROSS_ENCODER_SETUP) from e
 
             log.info("loading reranker %s …", self.model_name)
-            self._model = CrossEncoder(self.model_name, max_length=512)
+            options = {"local_files_only": True, "trust_remote_code": False, "model_kwargs": {"use_safetensors": True}} if self.offline else {}
+            self._model = CrossEncoder(model, max_length=512, **options)
 
     def rerank(self, query: str, items: list[Any], text_key: str = "text") -> list[Any]:
         if not items:
@@ -143,11 +147,13 @@ def rerank_or_original(
         return items
 
 
-def make_reranker(provider: str, model: str) -> Reranker:
+def make_reranker(provider: str, model: str, *, offline: bool = False) -> Reranker:
     if provider in ("none", "noop"):
         return NoopReranker()
     if provider == "cross-encoder":
-        return CrossEncoderReranker(model)
+        return CrossEncoderReranker(model, offline=offline)
     if provider == "cohere":
+        if offline:
+            raise ProviderError("offline runtime requires local or disabled reranking")
         return CohereReranker(model or "rerank-v3.5")
     raise ValueError(f"unknown reranker provider: {provider}")

@@ -32,6 +32,12 @@ log = get_logger("lightstack.pipeline")
 
 _LEXICAL_PAGE_CHARS = 100_000
 _PARTIAL_PDF_WARNING = "PDF pages without native text were not indexed; OCR was not performed."
+_PARTIAL_OFFICE_WARNING = "Some Office content or slides could not be extracted as native text; OCR was not performed."
+_OFFICE_WARNINGS = frozenset({
+    "drawings-or-embedded-objects", "revision-or-structured-content", "dynamic-fields",
+    "notes-comments-or-headers", "equations", "alternate-content", "spanned-cell-content",
+    "non-text-slide-shapes", "notes-or-comments",
+})
 
 
 def _native_pdf_coverage(count: object, textless: object, ocr: object) -> dict | None:
@@ -51,13 +57,55 @@ def _native_pdf_coverage(count: object, textless: object, ocr: object) -> dict |
     }
 
 
-def _native_pdf_extraction(doc: Document) -> dict | None:
+def _office_coverage(method: str, meta: dict) -> dict | None:
+    if meta.get("ocr_performed") is not False:
+        return None
+    unsupported = meta.get("unsupported_content")
+    if (
+        not isinstance(unsupported, list) or len(unsupported) > len(_OFFICE_WARNINGS)
+        or any(not isinstance(x, str) or x not in _OFFICE_WARNINGS for x in unsupported)
+        or len(set(unsupported)) != len(unsupported)
+    ):
+        return None
+    result = {"method": method, "ocr_performed": False, "unsupported_content": sorted(unsupported)}
+    if method == "docx-native":
+        count = meta.get("unlocated_sections")
+        if type(count) is not int or not 0 <= count <= 50_000:
+            return None
+        result["unlocated_sections"] = count
+    elif method == "pptx-native":
+        count, textless = meta.get("slide_count"), meta.get("textless_slides")
+        if (
+            type(count) is not int or not 1 <= count <= 2000
+            or not isinstance(textless, list) or len(textless) > count
+            or any(type(x) is not int or not 1 <= x <= count for x in textless)
+            or len(set(textless)) != len(textless)
+        ):
+            return None
+        result.update(slide_count=count, textless_slides=sorted(textless))
+    else:
+        return None
+    return result
+
+
+def _native_extraction(doc: Document) -> dict | None:
     """Publish only bounded, parser-observed native extraction coverage."""
     meta = doc.metadata
-    if meta.get("format") != "pdf":
-        return None
-    return _native_pdf_coverage(
-        meta.get("page_count"), meta.get("textless_pages"), meta.get("ocr_performed"),
+    if meta.get("format") == "pdf":
+        return _native_pdf_coverage(
+            meta.get("page_count"), meta.get("textless_pages"), meta.get("ocr_performed"),
+        )
+    if meta.get("format") in ("docx", "pptx"):
+        return _office_coverage(meta["format"] + "-native", meta)
+    return None
+
+
+def _partial_extraction(extraction: dict) -> bool:
+    # A document-level locator is not missing text. Only actual known omitted
+    # content or textless physical pages/slides count as partial extraction.
+    return bool(
+        extraction.get("textless_pages") or extraction.get("textless_slides")
+        or extraction.get("unsupported_content")
     )
 
 
@@ -70,20 +118,22 @@ def known_partial_extraction(root: Path) -> tuple[int | None, int | None]:
             if "extraction" not in row:
                 continue  # legacy extraction coverage is unknown
             extraction = row["extraction"]
-            if (
-                not isinstance(extraction, dict) or extraction.get("method") != "pdf-native"
-                or set(extraction) != {"method", "page_count", "textless_pages", "ocr_performed"}
-            ):
+            if not isinstance(extraction, dict):
                 return None, None
-            normalized = _native_pdf_coverage(
-                extraction.get("page_count"), extraction.get("textless_pages"),
-                extraction.get("ocr_performed"),
-            )
+            method = extraction.get("method")
+            if method == "pdf-native":
+                normalized = _native_pdf_coverage(
+                    extraction.get("page_count"), extraction.get("textless_pages"), extraction.get("ocr_performed"),
+                )
+            elif method in ("docx-native", "pptx-native"):
+                normalized = _office_coverage(method, extraction)
+            else:
+                return None, None
             doc_id = row["doc_id"]
-            if normalized is None or not isinstance(doc_id, str) or not doc_id:
+            if normalized is None or set(normalized) != set(extraction) or not isinstance(doc_id, str) or not doc_id:
                 return None, None
-            if normalized["textless_pages"]:
-                counts[doc_id] = max(counts.get(doc_id, 0), len(normalized["textless_pages"]))
+            if _partial_extraction(normalized):
+                counts[doc_id] = max(counts.get(doc_id, 0), len(normalized.get("textless_pages", [])))
         return len(counts), sum(counts.values())
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None, None
@@ -99,7 +149,7 @@ def _document_content_hash(doc: Document) -> str:
     return sha1(json.dumps(
         ["segment-provenance/v2", sha1(doc.text), [
             [sha1(segment.text), normalize_locator(segment.locator)] for segment in doc.segments
-        ], _native_pdf_extraction(doc)],
+        ], _native_extraction(doc)],
         ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     ))
 
@@ -379,12 +429,13 @@ class IngestionPipeline:
         stats.skipped = len(docs) - len(by_id)
         pending: list[tuple[Document, dict, set[str]]] = []
         for doc in by_id.values():
-            extraction = _native_pdf_extraction(doc)
-            if extraction and extraction["textless_pages"]:
+            extraction = _native_extraction(doc)
+            if extraction and _partial_extraction(extraction):
                 stats.partial_sources += 1
-                stats.textless_pdf_pages += len(extraction["textless_pages"])
-                if not stats.warnings:
-                    stats.warnings.append(_PARTIAL_PDF_WARNING)
+                stats.textless_pdf_pages += len(extraction.get("textless_pages", []))
+                warning = _PARTIAL_PDF_WARNING if extraction["method"] == "pdf-native" else _PARTIAL_OFFICE_WARNING
+                if warning not in stats.warnings:
+                    stats.warnings.append(warning)
             content_hash = _document_content_hash(doc)
             aliases = paths_by_id.get(doc.id, set()) - {doc.source}
             prior = manifest.get(doc.source)
@@ -627,7 +678,7 @@ class IngestionPipeline:
         failures = []
         for path in files:
             try:
-                docs.append(parse_file(path))
+                docs.append(parse_file(path, offline=True) if self.cfg.runtime.offline else parse_file(path))
             except Exception as e:
                 log.warning("parse failed %s: %s", path, e)
                 failures.append((path, f"{path}: {e}"))
@@ -643,5 +694,7 @@ class IngestionPipeline:
         enrich: bool = False,
         with_graph: bool | None = None,
     ) -> IngestStats:
+        if self.cfg.runtime.offline:
+            raise ValueError("website crawl is disabled by the offline runtime policy")
         docs = _crawl(url, depth=depth, max_pages=max_pages)
         return self.index_documents(docs, enrich=enrich, with_graph=with_graph)

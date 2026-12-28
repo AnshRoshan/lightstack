@@ -9,6 +9,7 @@ from dataclasses import asdict, replace
 from typing import Any
 
 from ..errors import ProviderError
+from ..prompt_budget import PromptBudget, PromptBudgetError
 from ..provenance import normalize_locator
 from ..types import Answer, Citation, LLMResult, RetrievedItem, ToolCall
 from ..utils import get_logger, truncate
@@ -29,15 +30,19 @@ _CONVERSATIONAL_PROMPT = (
 )
 
 
-def _read_turn(llm, messages: list[dict], tools: list[dict], stream: bool) -> LLMResult:
+def _read_turn(llm, messages: list[dict], tools: list[dict], stream: bool,
+               budget: PromptBudget | None = None) -> LLMResult:
+    kwargs = {"max_tokens": budget.completion_reserve} if budget is not None else {}
+    if budget is not None:
+        budget.require(messages, tools)
     if not stream:
-        result = llm.chat(messages, tools=tools or None)
+        result = llm.chat(messages, tools=tools or None, **kwargs)
         if len(result.content or "") > _MAX_TEXT:
             raise ProviderError("model response exceeded limit")
         return result
     parts: list[str] = []
     size = 0
-    flow = llm.stream(messages, tools=tools or None)
+    flow = llm.stream(messages, tools=tools or None, **kwargs)
     try:
         for delta in flow:
             if delta.kind == "text" and delta.text:
@@ -142,6 +147,43 @@ def _observe(ctx: ToolContext, execute, call: ToolCall) -> tuple[str, str]:
     return observation, status
 
 
+_WITHHELD = '{"error":"evidence withheld: insufficient prompt budget"}'
+_UNAUTHORIZED = '{"error":"tool was not authorized for this turn or its arguments were invalid"}'
+
+
+def _fit_observation(
+    budget: PromptBudget, messages: list[dict], index: int, observation: str,
+    tools: list[dict],
+) -> tuple[str, set[str] | None]:
+    """Return a whole fitting observation; a ref set means only those rows survived."""
+    def render(content: str) -> list[dict]:
+        messages[index]["content"] = content
+        return messages
+
+    if budget.fits(render(observation), tools):
+        return observation, None
+    # Structured retrieval can be trimmed only by complete ranked rows. Never
+    # chop arbitrary JSON or guess which citations a text slice represented.
+    try:
+        parsed, _end = json.JSONDecoder().raw_decode(observation)
+    except (ValueError, RecursionError):
+        parsed = None
+    rows = parsed if isinstance(parsed, list) else parsed.get("results") if isinstance(parsed, dict) else None
+    if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+        def payload(selected: list[dict]) -> str:
+            return json.dumps(selected if isinstance(parsed, list) else {**parsed, "results": selected},
+                              ensure_ascii=False)
+
+        if budget.fits(render(payload([])), tools):
+            kept = budget.select_segments(rows, lambda selected: render(payload(selected)), tools)
+            if kept:
+                refs = {row["ref"] for row in kept if isinstance(row.get("ref"), str)}
+                return payload(kept), refs
+    render(_WITHHELD)
+    budget.require(messages, tools)
+    return _WITHHELD, set()
+
+
 class AgentRunner:
     def __init__(self, llm, ctx: ToolContext):
         self.llm = llm
@@ -162,7 +204,7 @@ class AgentRunner:
         # A rewritten query, earlier turn or model argument cannot authorize a URL.
         targets = set(_URL.findall(question))
         unavailable: set[str] = set()
-        if not targets:
+        if not targets or self.ctx.offline:
             unavailable.add("fetch_url")
         if self.ctx.graph_store is None:
             unavailable.update(("graph_search", "community_overview"))
@@ -188,11 +230,26 @@ class AgentRunner:
             "role": "system",
             "content": _CONVERSATIONAL_PROMPT if conversational else build_system_prompt(vertical),
         }]
-        messages.extend(
+        historical = [
             {"role": turn["role"], "content": turn["content"]}
             for turn in history or []
             if turn.get("role") in ("user", "assistant") and isinstance(turn.get("content"), str)
-        )
+        ]
+        messages.extend(historical)
+        history_count = len(historical)
+        budget = self.ctx.prompt_budget
+
+        def fit_history(tools: list[dict]) -> None:
+            nonlocal history_count
+            if budget is None:
+                return
+            # Keep newest complete turns where possible, never trim the current
+            # question or silently remove mandatory system/tool framing.
+            while history_count and not budget.fits(messages, tools):
+                delete = 2 if history_count >= 2 and messages[1]["role"] == "user" and messages[2]["role"] == "assistant" else 1
+                del messages[1:1 + delete]
+                history_count -= delete
+            budget.require(messages, tools)
         user_content = question
         if search_query and search_query != question:
             user_content += f"\n\n(standalone search query: {search_query})"
@@ -200,10 +257,12 @@ class AgentRunner:
         steps: list[dict] = []
         answer_text = ""
         error = None
+        error_code = None
         max_steps = 1 if conversational else max(0, min(self.ctx.max_steps, 32))
         yield {
             "type": "start", "mode": mode,
             "tools": [t["function"]["name"] for t in all_tools], "max_steps": max_steps,
+            **({"prompt_budget": budget.metadata()} if budget is not None else {}),
         }
 
         try:
@@ -211,7 +270,8 @@ class AgentRunner:
             for step in range(1, max_steps + 1):
                 tools = [] if step == max_steps else all_tools
                 offered = {t["function"]["name"] for t in tools}
-                result = _read_turn(self.llm, messages, tools, stream)
+                fit_history(tools)
+                result = _read_turn(self.llm, messages, tools, stream, budget)
                 pending = result.tool_calls
                 if not pending:
                     if result.finish_reason != "stop":
@@ -250,20 +310,60 @@ class AgentRunner:
                         for call, _ in checked
                     ],
                 })
-                for call, allowed in checked:
+                next_tools = [] if step + 1 == max_steps else all_tools
+                observation_start = len(messages)
+                if budget is not None:
+                    # Reserve a complete tool response for every call ID before
+                    # performing any tool I/O. The next model turn includes the
+                    # exact tool schema (or none for the final answer).
+                    messages.extend(
+                        {"role": "tool", "tool_call_id": call.id, "content": _WITHHELD if allowed else _UNAUTHORIZED}
+                        for call, allowed in checked
+                    )
+                    fit_history(next_tools)
+                    observation_start = len(messages) - len(checked)
+                any_withheld = False
+                for offset, (call, allowed) in enumerate(checked):
                     if allowed:
                         if execute is None:
                             execute = make_executor(self.ctx, fetch_targets=targets)
                         yield {"type": "tool_start", "step": step, "name": call.name}
+                        prior = dict(self.ctx.citations) if budget is not None else {}
                         observation, status = _observe(self.ctx, execute, call)
+                        if budget is not None:
+                            observation, refs = _fit_observation(
+                                budget, messages, observation_start + offset, observation, next_tools,
+                            )
+                            if refs is not None:
+                                any_withheld = True
+                                self.ctx.mark_degraded()
+                                for key, citation in list(self.ctx.citations.items()):
+                                    if citation.ref_id not in refs:
+                                        if key in prior:
+                                            self.ctx.citations[key] = prior[key]
+                                        else:
+                                            del self.ctx.citations[key]
+                                if not refs and observation == _WITHHELD:
+                                    status = "failed"
                         yield {"type": "tool_end", "step": step, "name": call.name, "status": status,
                                "preview": {"ok": "Evidence checked", "empty": "No evidence", "failed": "Tool failed"}[status]}
                         steps.append({"step": step, "tool": call.name, "status": status})
                     else:
-                        observation = '{"error":"tool was not authorized for this turn or its arguments were invalid"}'
-                    messages.append({"role": "tool", "tool_call_id": call.id, "content": observation})
+                        observation = _UNAUTHORIZED
+                    if budget is None:
+                        messages.append({"role": "tool", "tool_call_id": call.id, "content": observation})
+                    else:
+                        messages[observation_start + offset]["content"] = observation
+                if budget is not None:
+                    budget.require(messages, next_tools)
+                    if any_withheld and not self.ctx.citations:
+                        raise PromptBudgetError()
             else:
                 error = f"step budget exhausted ({max_steps})"
+        except PromptBudgetError as exc:
+            self.ctx.mark_degraded()
+            self.ctx.citations.clear()
+            error, error_code = str(exc), exc.code
         except ProviderError:
             log.warning("agent provider failed or returned an incomplete turn")
             error = "model request failed or returned an incomplete turn"
@@ -279,12 +379,13 @@ class AgentRunner:
             answer_text = "(no answer produced)"
         if error:
             answer_text = ""
-            yield {"type": "error", "message": error}
+            yield {"type": "error", "message": error, **({"code": error_code} if error_code else {})}
 
         yield {
             "type": "done", "answer": answer_text, "citations": [asdict(c) for c in citations],
             "steps": steps, "error": error, "abstained": abstained,
             "retrieval_degraded": self.ctx.retrieval_degraded,
+            **({"error_code": error_code} if error_code else {}),
         }
 
 

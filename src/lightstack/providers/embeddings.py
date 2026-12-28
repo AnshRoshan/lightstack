@@ -8,6 +8,7 @@ import numpy as np
 
 from ..config import EmbeddingConfig
 from ..errors import ProviderError
+from ..runtime_policy import local_model_directory, require_local_endpoint
 from ..utils import get_logger
 
 log = get_logger("lightstack.embeddings")
@@ -44,16 +45,18 @@ class EmbeddingProvider(ABC):
 class SentenceTransformerEmbeddings(EmbeddingProvider):
     name = "sentence-transformers"
 
-    def __init__(self, model_name: str, batch_size: int = 64):
+    def __init__(self, model_name: str, batch_size: int = 64, *, offline: bool = False):
         if batch_size <= 0:
             raise ProviderError("embedding batch_size must be positive")
         self.model_name = model_name
+        self.offline = offline
         self.batch_size = batch_size
         self._model = None
         self.dim = 0
 
     def _ensure(self):
         if self._model is None:
+            model = str(local_model_directory(self.model_name)) if self.offline else self.model_name
             try:
                 import torch
                 from sentence_transformers import SentenceTransformer
@@ -64,7 +67,8 @@ class SentenceTransformerEmbeddings(EmbeddingProvider):
                 ) from e
             device = "cuda" if torch.cuda.is_available() else "cpu"
             log.info("loading embedding model %s on %s …", self.model_name, device)
-            self._model = SentenceTransformer(self.model_name, device=device)
+            options = {"local_files_only": True, "trust_remote_code": False, "model_kwargs": {"use_safetensors": True}} if self.offline else {}
+            self._model = SentenceTransformer(model, device=device, **options)
             self.dim = int(self._model.get_sentence_embedding_dimension())
 
     def embed(self, texts: list[str]) -> np.ndarray:
@@ -84,19 +88,25 @@ class SentenceTransformerEmbeddings(EmbeddingProvider):
 class OpenAICompatEmbeddings(EmbeddingProvider):
     name = "openai-compatible"
 
-    def __init__(self, model: str, base_url: str | None, api_key_env: str, batch_size: int = 64):
+    def __init__(self, model: str, base_url: str | None, api_key_env: str, batch_size: int = 64, *, offline: bool = False):
         import os
 
         if batch_size <= 0:
             raise ProviderError("embedding batch_size must be positive")
         self.model_name = model
         self.base_url = base_url
-        api_key = os.environ.get(api_key_env) or "not-needed"
+        api_key = (os.environ.get(api_key_env) if not offline or api_key_env != "OPENAI_API_KEY" else None) or "not-needed"
         try:
             from openai import OpenAI
         except ImportError as e:
             raise ProviderError(f"openai package missing: {e}") from e
-        self.client = OpenAI(base_url=base_url, api_key=api_key)
+        options = {}
+        if offline:
+            require_local_endpoint(base_url)
+            from openai import DefaultHttpxClient
+
+            options["http_client"] = DefaultHttpxClient(trust_env=False, follow_redirects=False)
+        self.client = OpenAI(base_url=base_url, api_key=api_key, **options)
         self.batch_size = batch_size
         self.dim = 0
 
@@ -123,9 +133,9 @@ class OpenAICompatEmbeddings(EmbeddingProvider):
         return arr
 
 
-def make_embedding_provider(cfg: EmbeddingConfig) -> EmbeddingProvider:
+def make_embedding_provider(cfg: EmbeddingConfig, *, offline: bool = False) -> EmbeddingProvider:
     if cfg.provider == "sentence-transformers":
-        return SentenceTransformerEmbeddings(cfg.model, cfg.batch_size)
+        return SentenceTransformerEmbeddings(cfg.model, cfg.batch_size, offline=offline)
     if cfg.provider == "openai-compatible":
-        return OpenAICompatEmbeddings(cfg.model, cfg.base_url, cfg.api_key_env, cfg.batch_size)
+        return OpenAICompatEmbeddings(cfg.model, cfg.base_url, cfg.api_key_env, cfg.batch_size, offline=offline)
     raise ProviderError(f"unknown embedding provider: {cfg.provider}")

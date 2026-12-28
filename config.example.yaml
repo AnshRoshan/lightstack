@@ -7,6 +7,9 @@
 #   hybrid -> local embeddings/rerank, cloud LLM (best quality/cost balance)
 mode: hybrid
 
+runtime:
+  offline: false  # true requires mode: local and explicit local providers/artifacts
+
 embedding:
   provider: auto            # auto | sentence-transformers | openai-compatible
   model: auto               # auto -> BAAI/bge-small-en-v1.5 (local) | text-embedding-3-small (cloud)
@@ -20,6 +23,7 @@ llm:
   base_url: null            # e.g. http://localhost:11434/v1 for Ollama, or vLLM/LM Studio
   temperature: 0.2
   max_tokens: 2048
+  context_window_tokens: null  # optional conservative total main agent/synthesis budget
 
 rerank:
   provider: auto            # auto -> cross-encoder in local/hybrid, none in cloud

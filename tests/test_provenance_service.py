@@ -154,3 +154,30 @@ def test_malformed_stored_pdf_coverage_is_unknown_not_complete(tmp_path):
     ):
         manifest.write_text(json.dumps({**row, "extraction": malformed}) + "\n", encoding="utf-8")
         assert known_partial_extraction(tmp_path) == (None, None)
+
+
+def test_native_office_partial_coverage_and_exact_revision(app_config):
+    from lightstack.utils import load_jsonl
+
+    svc = _service(app_config)
+    doc = _doc(page=3)
+    doc.source = "native-fixture.pptx"
+    doc.segments[0].locator = {"kind": "slide", "slide": 1}
+    doc.segments[1].locator = {"kind": "slide", "slide": 3}
+    doc.metadata = {
+        "format": "pptx", "ocr_performed": False, "slide_count": 3,
+        "textless_slides": [2], "unsupported_content": ["non-text-slide-shapes"],
+    }
+    result = svc.pipeline.index_documents([doc], with_graph=False)
+    assert result.indexed == 1 and result.partial_sources == 1 and result.textless_pdf_pages == 0
+    assert "Office content" in result.warnings[0]
+    assert svc.status()["known_partial_sources"] == 1
+    assert svc.status()["known_textless_pdf_pages"] == 0
+    row = load_jsonl(svc.root / "manifest.jsonl")[0]
+    assert row["extraction"]["textless_slides"] == [2]
+    assert search_pages(svc.lexical, "monograph")[0].locator == {"kind": "slide", "slide": 3}
+    # A trailing blank slide changes coverage even if extracted text is unchanged.
+    doc.metadata.update(slide_count=4, textless_slides=[2, 4])
+    changed = svc.pipeline.index_documents([doc], with_graph=False)
+    assert changed.indexed == 1
+    assert load_jsonl(svc.root / "manifest.jsonl")[0]["extraction"]["textless_slides"] == [2, 4]

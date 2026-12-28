@@ -74,7 +74,12 @@
   .src .loc { color:var(--cyan); font-size:11.5px; overflow-wrap:anywhere; margin-bottom:5px; }
   .src .snip { color:var(--dim); }
   .cite-chip { display:inline-block; background:#123049; color:var(--cyan); border-radius:5px;
-               font-size:11px; padding:0 5px; margin:0 1px; cursor:pointer; vertical-align:super; }
+               font:inherit; font-size:11px; padding:2px 6px; margin:0 1px; cursor:pointer;
+               vertical-align:super; border:1px solid var(--border2); }
+  #citationInspector { border:1px solid var(--border2); padding:12px; border-radius:10px; margin-bottom:12px; }
+  #citationInspector p { white-space:pre-wrap; overflow-wrap:anywhere; margin:8px 0; }
+  #citationInspector button { color:var(--text); background:var(--panel); border:1px solid var(--border2);
+                             border-radius:5px; padding:6px 10px; cursor:pointer; }
   .field { margin-bottom:10px; }
   .field label { display:block; font-size:12px; color:var(--dim); margin-bottom:4px; }
   .field input[type=text] { width:100%; background:var(--panel); border:1px solid var(--border); color:var(--text);
@@ -140,7 +145,14 @@
       <button type="button" class="tab" aria-pressed="false" data-pane="data">Data</button>
       <button type="button" class="tab" aria-pressed="false" data-pane="system">System</button>
     </div>
-    <div class="pane active" id="pane-sources"><h3 class="sec">Retrieved sources</h3><div id="srcList" style="color:var(--dim);font-size:13px;">Nothing yet.</div></div>
+    <div class="pane active" id="pane-sources">
+      <section id="citationInspector" aria-labelledby="citationHeading" hidden>
+        <h3 id="citationHeading" class="sec" tabindex="-1">Evidence from selected answer</h3>
+        <p id="citationDetail" role="status" aria-live="polite"></p>
+        <button id="citationBack" type="button">Return to citation</button>
+      </section>
+      <h3 class="sec">Retrieved sources (latest answer)</h3><div id="srcList" style="color:var(--dim);font-size:13px;">Nothing yet.</div>
+    </div>
 
     <div class="pane" id="pane-data">
       <h3 class="sec">Index files or folders (server-local paths)</h3>
@@ -250,13 +262,14 @@ function updateModeDesc() {
 }
 
 /* ---------- tabs ---------- */
-document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
+function activatePane(pane) {
   document.querySelectorAll('.tab').forEach(x => { x.classList.remove('active'); x.setAttribute('aria-pressed', 'false'); });
   document.querySelectorAll('.pane').forEach(x => x.classList.remove('active'));
-  t.classList.add('active');
-  t.setAttribute('aria-pressed', 'true');
-  $('#pane-' + t.dataset.pane).classList.add('active');
-}));
+  const tab = document.querySelector('.tab[data-pane="' + pane + '"]');
+  if (tab) { tab.classList.add('active'); tab.setAttribute('aria-pressed', 'true'); }
+  $('#pane-' + pane).classList.add('active');
+}
+document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => activatePane(t.dataset.pane)));
 
 /* ---------- chat helpers ---------- */
 function addMsg(role, text) {
@@ -328,15 +341,77 @@ function citationLocation(locator) {
   }
   return fallback;
 }
-function renderSources(citations) {
+const validCitationRef = ref => typeof ref === 'string' && /^S[1-9][0-9]{0,5}$/.test(ref);
+const validCitationScope = scope => typeof scope === 'string' && /^[a-f0-9]{32}$/.test(scope);
+let citationRequest = 0;
+let citationTrigger = null;
+
+async function inspectCitation(scope, ref, trigger) {
+  const request = ++citationRequest;
+  citationTrigger = trigger;
+  activatePane('sources');
+  const panel = $('#citationInspector'), detail = $('#citationDetail');
+  panel.hidden = false;
+  $('#citationHeading').focus();
+  detail.textContent = 'Loading recorded excerpt…';
+  if (!validCitationRef(ref) || !validCitationScope(scope)) {
+    detail.textContent = 'Inspection is unavailable for this answer.';
+    return;
+  }
+  try {
+    const response = await authorizedFetch('/api/citations/' + scope + '/' + ref);
+    if (request !== citationRequest) return;
+    if (!response.ok) {
+      detail.textContent = response.status === 410 ? 'The indexed corpus changed. This citation is stale.' :
+        response.status === 404 ? 'This citation is unavailable or expired.' :
+        response.status === 409 ? 'The index is busy. Select the citation again to retry.' :
+        'Citation inspection is unavailable.';
+      return;
+    }
+    const data = await response.json();
+    if (request !== citationRequest) return;
+    const c = data.citation;
+    if (data.kind !== 'recorded_excerpt' || data.scope !== scope || !c || c.ref_id !== ref) {
+      detail.textContent = 'Citation inspection is unavailable.';
+      return;
+    }
+    detail.textContent = '[' + ref + '] ' + String(c.title || '(untitled)') + '\n' + String(c.source || '') +
+      '\n' + citationLocation(c.locator) + '\n\nRecorded indexed excerpt from that answer (original file not checked):\n' +
+      String(c.snippet || '');
+  } catch {
+    if (request === citationRequest) detail.textContent = 'Citation inspection is unavailable.';
+  }
+}
+function closeCitation() {
+  ++citationRequest;
+  $('#citationInspector').hidden = true;
+  $('#citationDetail').textContent = '';
+  if (citationTrigger && citationTrigger.isConnected !== false) citationTrigger.focus();
+  else $('#q').focus();
+  citationTrigger = null;
+}
+$('#citationBack').addEventListener('click', closeCitation);
+$('#citationInspector').addEventListener('keydown', e => {
+  if (e.key === 'Escape') { e.preventDefault(); closeCitation(); }
+});
+function citationButton(scope, ref) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'cite-chip';
+  button.textContent = '[' + ref + ']';
+  button.setAttribute('aria-label', 'Inspect citation ' + ref + ' from this answer');
+  button.addEventListener('click', () => inspectCitation(scope, ref, button));
+  return button;
+}
+function renderSources(citations, scope = null) {
   srcList.replaceChildren();
   if (!Array.isArray(citations)) return;
   for (const c of citations) {
-    if (!/^S\d+$/.test(String(c.ref_id || ''))) continue;
+    if (!validCitationRef(c.ref_id)) continue;
     const d = document.createElement('div');
-    d.className = 'src'; d.id = 'src-' + c.ref_id;
+    d.className = 'src';
     const title = document.createElement('div'); title.className = 't';
-    const ref = document.createElement('span'); ref.className = 'ref'; ref.textContent = c.ref_id;
+    const ref = citationButton(scope, c.ref_id); ref.className += ' ref';
     title.appendChild(ref);
     title.appendChild(document.createTextNode(String(c.title || '(untitled)')));
     const source = document.createElement('div'); source.className = 'u'; source.textContent = String(c.source || '');
@@ -346,9 +421,20 @@ function renderSources(citations) {
     d.append(title, source, location, snippet); srcList.appendChild(d);
   }
 }
-function linkCitations(bubble) {
-  bubble.innerHTML = bubble.innerHTML.replace(/\[(S\d+)\]/g, (m, ref) =>
-    `<span class="cite-chip" onclick="document.getElementById('src-${ref}')?.scrollIntoView({behavior:'smooth'})">${ref}</span>`);
+function linkCitations(bubble, citations, scope) {
+  const refs = new Set((Array.isArray(citations) ? citations : []).map(c => c.ref_id).filter(validCitationRef));
+  const answer = bubble.textContent;
+  const matches = [...answer.matchAll(/\[(S[1-9][0-9]{0,5})\]/g)].filter(m => refs.has(m[1]));
+  if (!matches.length) return;
+  const nodes = [];
+  let start = 0;
+  for (const match of matches) {
+    nodes.push(document.createTextNode(answer.slice(start, match.index)));
+    nodes.push(citationButton(scope, match[1]));
+    start = match.index + match[0].length;
+  }
+  nodes.push(document.createTextNode(answer.slice(start)));
+  bubble.replaceChildren(...nodes);
 }
 
 /* ---------- ask ---------- */
@@ -364,7 +450,7 @@ async function ask(question) {
     return authorizedFetch('/api/query', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({question, mode: $('#mode').value, session_id: SESSION})
+      body: JSON.stringify({question, mode: $('#mode').value, session_id: SESSION, inspect_citations: true})
     });
   }
 
@@ -411,9 +497,12 @@ async function ask(question) {
           closeTrace();
           finished = true;
           bubble.textContent = ev.error ? 'Query failed. Check the local server logs.' : String(ev.answer ?? '');
-          if (!ev.error && ev.cached) bubble.insertAdjacentHTML('beforeend', '<span class="badge">cached</span>');
-          renderSources(ev.citations);
-          linkCitations(bubble);
+          renderSources(ev.citations, ev.citation_scope);
+          linkCitations(bubble, ev.citations, ev.citation_scope);
+          if (!ev.error && ev.cached) {
+            const badge = document.createElement('span'); badge.className = 'badge'; badge.textContent = 'cached';
+            bubble.appendChild(badge);
+          }
         }
       }
     }
@@ -437,6 +526,21 @@ $('#q').addEventListener('keydown', e => {
 });
 
 /* ---------- data pane ---------- */
+function ingestionCoverage(stats) {
+  const parts = [];
+  if (Number.isSafeInteger(stats.partial_sources) && stats.partial_sources > 0) {
+    parts.push(`PARTIAL: ${stats.partial_sources} sources with known extraction limitations.`);
+  }
+  if (Number.isSafeInteger(stats.textless_pdf_pages) && stats.textless_pdf_pages > 0) {
+    parts.push(`${stats.textless_pdf_pages} PDF pages without native text; OCR not performed.`);
+  }
+  if (Array.isArray(stats.warnings)) {
+    for (const warning of stats.warnings) {
+      if (typeof warning === 'string' && warning.trim()) parts.push(warning);
+    }
+  }
+  return parts.length ? '\n' + parts.join('\n') : '';
+}
 $('#btnIndex').addEventListener('click', async () => {
   const log = $('#idxLog'); const btn = $('#btnIndex');
   const paths = $('#idxPaths').value.split(',').map(s => s.trim()).filter(Boolean);
@@ -451,7 +555,7 @@ $('#btnIndex').addEventListener('click', async () => {
     log.className = !j.ok ? 'log bad' : j.partial_sources ? 'log' : 'log ok';
     log.textContent = `indexed=${j.indexed} skipped=${j.skipped} chunks=${j.chunks}` +
                       (j.entities ? ` entities=${j.entities}` : '') + (j.failed ? ` FAILED=${j.failed}` : '') +
-                      (j.partial_sources ? ` PARTIAL: ${j.partial_sources} sources, ${j.textless_pdf_pages} PDF pages without native text; OCR not performed.` : '');
+                      ingestionCoverage(j);
   } catch (e) { log.className = 'log bad'; log.textContent = 'error: ' + e.message; }
   finally { btn.disabled = false; }
 });
@@ -469,7 +573,7 @@ $('#btnCrawl').addEventListener('click', async () => {
     log.className = !j.ok ? 'log bad' : j.partial_sources ? 'log' : 'log ok';
     log.textContent = `pages=${j.indexed} chunks=${j.chunks}` +
                       (j.failed ? ` FAILED=${j.failed}` : '') +
-                      (j.partial_sources ? ` PARTIAL: ${j.partial_sources} sources, ${j.textless_pdf_pages} PDF pages without native text; OCR not performed.` : '');
+                      ingestionCoverage(j);
   } catch (e) { log.className = 'log bad'; log.textContent = 'error: ' + e.message; }
   finally { btn.disabled = false; }
 });

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..errors import ProviderError
+from ..runtime_policy import require_local_endpoint
 from ..types import LLMResult, ToolCall
 from ..utils import get_logger
 
@@ -90,12 +91,18 @@ class LLMProvider(ABC):
 
 
 class OpenAICompatLLM(LLMProvider):
-    def __init__(self, model: str, base_url: str | None, api_key: str, provider_name: str):
+    def __init__(self, model: str, base_url: str | None, api_key: str, provider_name: str, *, offline: bool = False):
         from openai import OpenAI
 
         self.name = provider_name
         self.model = model
-        self.client = OpenAI(base_url=base_url, api_key=api_key or "not-needed")
+        options = {}
+        if offline:
+            require_local_endpoint(base_url)
+            from openai import DefaultHttpxClient
+
+            options["http_client"] = DefaultHttpxClient(trust_env=False, follow_redirects=False)
+        self.client = OpenAI(base_url=base_url, api_key=api_key or "not-needed", **options)
 
     def chat(self, messages, tools=None, temperature=0.2, max_tokens=2048) -> LLMResult:
         try:
@@ -275,16 +282,18 @@ def _safe_json(s: str | None) -> dict:
         return {}
 
 
-def make_llm_provider(cfg) -> LLMProvider:
+def make_llm_provider(cfg, *, offline: bool = False) -> LLMProvider:
     """cfg: resolved LLMConfig."""
     import os
 
+    if offline and cfg.provider not in {"ollama", "openai-compatible"}:
+        raise ProviderError("offline runtime requires a local LLM")
     if cfg.provider in ("openai", "openai-compatible"):
         base = cfg.base_url or ("https://api.openai.com/v1" if cfg.provider == "openai" else None)
         key = os.environ.get("OPENAI_API_KEY") if (cfg.provider == "openai" or "api.openai.com" in (base or "")) else os.environ.get("OPENAI_API_KEY", "not-needed")
-        return OpenAICompatLLM(cfg.model, base, key, provider_name=cfg.provider)
+        return OpenAICompatLLM(cfg.model, base, "not-needed" if offline else key, provider_name=cfg.provider, offline=offline)
     if cfg.provider == "ollama":
-        return OpenAICompatLLM(cfg.model, cfg.base_url or "http://localhost:11434/v1", "ollama", provider_name="ollama")
+        return OpenAICompatLLM(cfg.model, cfg.base_url or "http://localhost:11434/v1", "ollama", provider_name="ollama", offline=offline)
     if cfg.provider == "anthropic":
         return AnthropicLLM(cfg.model)
     raise ProviderError(f"unknown llm provider: {cfg.provider}")

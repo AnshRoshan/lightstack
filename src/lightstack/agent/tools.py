@@ -11,6 +11,7 @@ from hashlib import sha256
 from typing import Any
 
 from ..errors import ToolError
+from ..prompt_budget import PromptBudget
 from ..provenance import normalize_locator
 from ..types import Citation, RetrievedItem
 from ..utils import truncate
@@ -250,6 +251,8 @@ class ToolContext:
     max_steps: int = 8
     strip_refinement: bool = True
     parallel_hybrid: bool = field(default=False, kw_only=True)
+    prompt_budget: PromptBudget | None = field(default=None, kw_only=True)
+    offline: bool = field(default=False, kw_only=True)
     citations: dict[str, Citation] = field(default_factory=dict)
     last_verdict: str | None = None
     retrieval_degraded: bool = False
@@ -427,6 +430,8 @@ def make_executor(
                 }, ensure_ascii=False)
 
             if name == "fetch_url":
+                if ctx.offline:
+                    return '{"error":"live URL retrieval is disabled by the offline runtime policy"}'
                 if args["url"] not in authorized_fetch_targets:
                     return '{"error":"live URL was not authorized for this request"}'
                 from ..ingestion.crawler import crawl
