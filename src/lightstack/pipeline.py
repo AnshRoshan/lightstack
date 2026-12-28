@@ -28,6 +28,13 @@ from .stores.lexical import LEGACY_PROFILE, TABLE_PROFILE, LexicalStore
 from .stores.vector import VectorStore
 from .types import Document
 from .utils import get_logger, load_jsonl, new_doc_id, now_iso, sha1, tokenizer_profile
+from .writer_journal import (
+    WriterRecoveryRequired,
+    encode_writer_manifest,
+    load_writer_manifest,
+    require_ready_writer_manifest,
+    require_writer_capacity,
+)
 
 log = get_logger("lightstack.pipeline")
 
@@ -411,24 +418,25 @@ class IngestionPipeline:
     def _load_manifest(self) -> dict[str, dict]:
         return {row["path"]: row for row in load_jsonl(self.manifest_path)}
 
-    def _save_manifest(self, manifest: dict[str, dict]) -> None:
+    def _save_manifest(self, manifest: dict[str, dict], *, encoded: bytes | None = None) -> bytes:
         """Atomically publish the journal without truncating the previous manifest."""
+        payload = encoded if encoded is not None else encode_writer_manifest(manifest)
         directory = self.manifest_path.parent
         directory.mkdir(parents=True, exist_ok=True)
         temporary: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=directory, prefix=".manifest-", delete=False
+                mode="wb", dir=directory, prefix=".manifest-", delete=False
             ) as stream:
                 temporary = Path(stream.name)
-                for row in manifest.values():
-                    stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+                stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, self.manifest_path)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+        return payload
 
     def _index_profile(self, enrich: bool, with_graph: bool) -> str:
         """Scope unchanged-file skips to options that affect indexed evidence."""
@@ -442,6 +450,8 @@ class IngestionPipeline:
         }
         if self.cfg.index.lexical_profile != LEGACY_PROFILE:
             config["lexical_profile"] = self.cfg.index.lexical_profile
+        if self.cfg.index.capture_cross_references:
+            config["cross_reference_profile"] = "complete-utf8-markdown-chunk-v1"
         if enrich or with_graph:
             llm = self._require_llm()
             config["llm"] = {
@@ -492,16 +502,33 @@ class IngestionPipeline:
         parse_failures: list[tuple[Path, str]] | None = None,
         _captured_receipts: dict[str, SourceByteReceipt] | None = None,
     ) -> IngestStats:
-        # Refuse incompatible existing lexical schemas before any corpus mutation.
-        self.lexical.validate_profile()
         parse_failures = parse_failures or []
+        failure_sources = [str(path) for path, _ in parse_failures]
+        # The staged-upload path intentionally deduplicates identical
+        # documents. Do not collapse two different observations sharing an
+        # input path/identity, or move one ID between two simultaneous inputs.
+        unique_inputs: dict[str, Document] = {}
+        for doc in docs:
+            if not isinstance(doc.source, str) or not isinstance(doc.id, str):
+                raise WriterRecoveryRequired()
+            previous = unique_inputs.get(doc.source)
+            if previous is not None and previous != doc:
+                raise WriterRecoveryRequired()
+            unique_inputs[doc.source] = doc
+        if len(set(failure_sources)) != len(failure_sources) or set(failure_sources).intersection(unique_inputs):
+            raise WriterRecoveryRequired()
+        # Validate the durable journal *before* model, graph or native writes.
+        manifest = load_writer_manifest(
+            self.cfg.resolved_root(), retry_sources=[(doc.source, doc.id) for doc in unique_inputs.values()],
+        )
+        require_writer_capacity(manifest, [*unique_inputs, *failure_sources])
+        self.lexical.validate_profile()
         stats = IngestStats(
             files_seen=len(docs) + len(parse_failures),
             failed=len(parse_failures),
             errors=[message for _, message in parse_failures],
         )
         with_graph = self.cfg.graph.enabled if with_graph is None else with_graph
-        manifest = self._load_manifest()
         vector_profile = embedding_profile(self.cfg, self.embeddings)
         _assert_embedding_profile(manifest.values(), vector_profile)
         graph_stale = (self.cfg.resolved_root() / "graph-invalidated").exists() or any(
@@ -522,6 +549,7 @@ class IngestionPipeline:
         by_id = {doc.id: doc for doc in by_source.values()}
         stats.skipped = len(docs) - len(by_id)
         pending: list[tuple[Document, dict, set[str]]] = []
+        planned_crossrefs: dict[str, dict] = {}
         for doc in by_id.values():
             extraction = _native_extraction(doc)
             if extraction and extraction["method"] == "pdf-selective-ocr":
@@ -541,6 +569,18 @@ class IngestionPipeline:
             content_hash = _document_content_hash(doc)
             receipt = (_captured_receipts or {}).get(doc.source)
             source_receipt = receipt.metadata() if receipt is not None else None
+            planned_crossref = None
+            if (
+                self.cfg.index.capture_cross_references and self.cfg.index.capture_source_receipts
+                and receipt is not None and receipt.size <= 64 * 1024
+                and doc.metadata.get("format") in {"md", "markdown"}
+            ):
+                from .retrieval.certified_markdown import certify_raw_markdown
+
+                candidate_chunks = chunk_document(doc, self.cfg.chunking)
+                planned_crossref = certify_raw_markdown(doc, candidate_chunks, receipt)
+            if planned_crossref is not None:
+                planned_crossrefs[doc.id] = planned_crossref
             aliases = paths_by_id.get(doc.id, set()) - {doc.source}
             prior = manifest.get(doc.source)
             prior_rows = [manifest[path] for path in sorted(aliases)]
@@ -553,6 +593,7 @@ class IngestionPipeline:
                 and not prior.get("pending")
                 and prior.get("hash") == content_hash
                 and prior.get("source_receipt") == source_receipt
+                and prior.get("cross_reference") == planned_crossref
                 and (prior.get("profile") == profile or "profile" not in prior)
                 and prior.get("title", doc.title) == doc.title
                 and prior.get("doc_id") == doc.id
@@ -588,6 +629,10 @@ class IngestionPipeline:
                 row["extraction"] = extraction
             if source_receipt is not None:
                 row["source_receipt"] = source_receipt
+            if planned_crossref is not None:
+                # Preallocate the bounded certificate bytes in the pending
+                # journal. Pending records never authorize retrieval.
+                row["cross_reference"] = planned_crossref
             if retired:
                 row["retired_ids"] = sorted(retired)
             row["graph_indexed"] = False
@@ -657,8 +702,12 @@ class IngestionPipeline:
 
         # Persist all intentions before modifying either index. An unrelated
         # successful ingest must not certify a prior interrupted replacement.
+        # A completed row only changes its chunk count/booleans and drops
+        # pending/retired fields. Reserve growth for every count before any
+        # native write, even when the pending payload is near the byte cap.
+        pending_payload = encode_writer_manifest(manifest, reserve_bytes=32 * len(pending))
         mark_corpus_revision(self.cfg.resolved_root(), ready=False)
-        self._save_manifest(manifest)
+        self._save_manifest(manifest, encoded=pending_payload)
         pending_communities: list[dict] = []
         try:
             enricher = Enricher(self._require_llm(), self.cfg.index) if enrich else None
@@ -772,6 +821,17 @@ class IngestionPipeline:
                                 stats.entities += len(ext.entities)
                                 stats.relations += len(ext.relationships)
                     row["chunks"] = len(chunks)
+                    planned = planned_crossrefs.get(doc.id)
+                    if planned is not None and vectors is not None:
+                        from .retrieval.certified_markdown import certify_raw_markdown
+
+                        actual = certify_raw_markdown(doc, chunks, (_captured_receipts or {}).get(doc.source))
+                        if actual == planned:
+                            row["cross_reference"] = actual
+                        else:
+                            row.pop("cross_reference", None)
+                    elif planned is not None:
+                        row.pop("cross_reference", None)
                     if use_graph and chunks and self.cfg.graph.community_summaries:
                         pending_communities.append(row)
                     else:
@@ -801,12 +861,13 @@ class IngestionPipeline:
                 except Exception as e:
                     log.warning("community build failed: %s", e)
         finally:
-            self._save_manifest(manifest)
+            final_payload = self._save_manifest(manifest)
 
         stats.graph_stale = stats.graph_stale or any(
             bool(row.get("graph_stale") or row.get("graph_pending")) for row in manifest.values()
         )
         if not stats.failed and not any(row.get("pending") for row in manifest.values()):
+            require_ready_writer_manifest(final_payload)
             mark_corpus_revision(self.cfg.resolved_root(), ready=True)
         return stats
 
@@ -819,6 +880,9 @@ class IngestionPipeline:
         force: bool = False,
     ) -> IngestStats:
         files = collect_files(paths, recursive=recursive)
+        load_writer_manifest(
+            self.cfg.resolved_root(), retry_sources=[(str(path), new_doc_id(str(path))) for path in files],
+        )
         docs: list[Document] = []
         failures = []
         captured_receipts: dict[str, SourceByteReceipt] = {}
@@ -861,5 +925,6 @@ class IngestionPipeline:
     ) -> IngestStats:
         if self.cfg.runtime.offline:
             raise ValueError("website crawl is disabled by the offline runtime policy")
+        load_writer_manifest(self.cfg.resolved_root())
         docs = _crawl(url, depth=depth, max_pages=max_pages)
         return self.index_documents(docs, enrich=enrich, with_graph=with_graph)

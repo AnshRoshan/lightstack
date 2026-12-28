@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import OrderedDict
@@ -9,10 +10,12 @@ from threading import Lock
 from time import monotonic
 from uuid import uuid4
 
+from .evidence_packet import build_evidence_packet, canonical_refs
 from .provenance import normalize_locator
 
 _SCOPE = re.compile(r"[0-9a-f]{32}")
 _REF = re.compile(r"S[1-9][0-9]{0,5}")
+_PROFILE = re.compile(r"[0-9a-f]{64}")
 
 
 class CitationStale(Exception):
@@ -21,7 +24,7 @@ class CitationStale(Exception):
 
 class CitationSnapshots:
     def __init__(self, *, max_turns: int = 128, max_bytes: int = 2 * 1024 * 1024, ttl: float = 1800):
-        self._turns: OrderedDict[str, tuple[float, str, bytes]] = OrderedDict()
+        self._turns: OrderedDict[str, tuple[float, str, str | None, bytes]] = OrderedDict()
         self._max_turns = max_turns
         self._max_bytes = max_bytes
         self._ttl = ttl
@@ -29,16 +32,18 @@ class CitationSnapshots:
         self._lock = Lock()
 
     def _remove(self, scope: str) -> None:
-        _, revision, payload = self._turns.pop(scope)
-        self._bytes -= len(scope) + len(revision) + len(payload)
+        _, revision, profile, payload = self._turns.pop(scope)
+        self._bytes -= len(scope) + len(revision) + len(profile or "") + len(payload)
 
     def _expire(self, now: float) -> None:
         # Entries remain in insertion order so expiration never needs a scan.
         while self._turns and next(iter(self._turns.values()))[0] <= now:
             self._remove(next(iter(self._turns)))
 
-    def publish(self, revision: str, citations: object) -> str | None:
+    def publish(self, revision: str, citations: object, *, profile_digest: str | None = None) -> str | None:
         if not isinstance(citations, list) or not 1 <= len(citations) <= 100:
+            return None
+        if profile_digest is not None and (not isinstance(profile_digest, str) or not _PROFILE.fullmatch(profile_digest)):
             return None
         rows: dict[str, dict] = {}
         for citation in citations:
@@ -58,7 +63,13 @@ class CitationSnapshots:
             }
         payload = json.dumps(rows, separators=(",", ":")).encode("ascii")
         scope = uuid4().hex
-        size = len(scope) + len(revision) + len(payload)
+        if profile_digest is not None:
+            # The exported marker binds the recorded profile to this turn
+            # without making low-entropy config/argument digests enumerable.
+            profile_digest = hashlib.sha256(
+                b"lightstack-recorded-profile/v1\0" + scope.encode("ascii") + profile_digest.encode("ascii")
+            ).hexdigest()
+        size = len(scope) + len(revision) + len(profile_digest or "") + len(payload)
         if size > self._max_bytes:
             return None
         with self._lock:
@@ -68,7 +79,7 @@ class CitationSnapshots:
                 len(self._turns) >= self._max_turns or self._bytes + size > self._max_bytes
             ):
                 self._remove(next(iter(self._turns)))
-            self._turns[scope] = (now + self._ttl, revision, payload)
+            self._turns[scope] = (now + self._ttl, revision, profile_digest, payload)
             self._bytes += size
         return scope
 
@@ -80,11 +91,30 @@ class CitationSnapshots:
             row = self._turns.get(scope)
             if row is None:
                 return None
-            _, expected, payload = row
+            _, expected, _, payload = row
             if revision != expected:
                 self._remove(scope)
                 raise CitationStale()
         return json.loads(payload).get(ref)
+
+    def packet(self, scope: str, refs: list[str], revision: str | None) -> dict | None:
+        """Resolve all selected rows from one immutable stored turn, never by global ref."""
+        selected = canonical_refs(refs)
+        if not isinstance(scope, str) or not _SCOPE.fullmatch(scope):
+            return None
+        with self._lock:
+            self._expire(monotonic())
+            row = self._turns.get(scope)
+            if row is None:
+                return None
+            _, expected, profile, payload = row
+            if expected != revision:
+                self._remove(scope)
+                raise CitationStale()
+        records = json.loads(payload)
+        if profile is None or any(ref not in records for ref in selected):
+            return None
+        return build_evidence_packet(scope, expected, profile, records, selected)
 
     def clear(self) -> None:
         with self._lock:

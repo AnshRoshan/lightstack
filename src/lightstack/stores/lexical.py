@@ -393,5 +393,12 @@ class LexicalStore:
     def clear(self) -> None:
         with self._open_lock:
             self._index = None
+            if self.dir.is_symlink():
+                raise StoreError("lexical reset refused an unexpected symbolic link")
             if self.dir.exists():
-                shutil.rmtree(self.dir, ignore_errors=True)
+                try:
+                    shutil.rmtree(self.dir)
+                except OSError as exc:
+                    raise StoreError("lexical reset could not remove all native artifacts") from exc
+            if self.dir.exists() or self.dir.is_symlink():
+                raise StoreError("lexical reset did not remove the native directory")

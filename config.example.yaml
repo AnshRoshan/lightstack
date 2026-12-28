@@ -68,6 +68,7 @@ agent:
   batch_probe_embeddings: false  # one bounded call for exact decomposed probes; failed batch uses lexical fallback
   requirement_ledger: false      # per-probe retained evidence coverage; not semantic entailment
   hierarchical_context: false   # direct indexed parent/neighbor evidence; requires llm.context_window_tokens
+  author_linked_context: false  # certified local Markdown author links; requires explicit capture and prompt budget
   query_expansion: false        # stateless auto hybrid/vector only, up to two additive retrieval variants
 
 cache:
@@ -87,6 +88,7 @@ index:
   root: .lightstack           # where indexes/manifest/cache live
   lexical_profile: legacy-v1  # unicode-nfc-v1 or unicode-table-v1 require explicit reset/reindex
   capture_source_receipts: false  # exact parser-byte snapshot for optional source reconciliation
+  capture_cross_references: false # narrow complete raw Markdown certificates; requires source receipts
 
 server:
   host: 127.0.0.1
@@ -97,6 +99,7 @@ server:
   cors_origins: []          # exact origins only; empty = same-origin Studio
   max_request_bytes: 262144 # JSON request body limit
   uploads_enabled: false    # staged local files; explicit indexing requires runtime.offline: true
+  source_inventory_enabled: false  # authenticated manifest-only source picker; manual refresh
   upload_max_file_bytes: 52428800
   upload_max_total_bytes: 268435456
   upload_max_files: 64

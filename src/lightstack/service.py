@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from threading import Lock, RLock
@@ -23,6 +23,7 @@ from .citation_inspection import CitationSnapshots, CitationStale
 from .config import AppConfig, load_config
 from .errors import ConfigError, LightStackError
 from .metadata_filters import FilterUnavailable, MetadataFilter
+from .operational_receipts import capture_turn_receipt, observe_turn_event, receipt_profile
 from .pipeline import (
     IngestionPipeline,
     IngestStats,
@@ -43,6 +44,7 @@ from .stores.sql_catalog import SQLCatalog
 from .stores.vector import VectorStore
 from .types import Answer, RetrievedItem
 from .utils import get_logger
+from .writer_journal import load_writer_manifest
 
 log = get_logger("lightstack.service")
 
@@ -232,6 +234,9 @@ class LightStack:
     def pipeline(self) -> IngestionPipeline:
         with self._components_lock:
             if self._pipeline is None:
+                # Do not construct even a lazy provider or vector directory
+                # when the durable journal is not safe for a new writer.
+                load_writer_manifest(self.root)
                 self._pipeline = IngestionPipeline(
                     self.cfg, self.embeddings, None, self.lexical, self.vector, None,
                     llm_factory=lambda: self.llm, graph_factory=lambda: self.graph,
@@ -267,10 +272,12 @@ class LightStack:
         force: bool = False,
     ) -> IngestStats:
         with self._operation(write=True):
+            load_writer_manifest(self.root)
             return self.pipeline.ingest_paths(paths, recursive=recursive, enrich=enrich, with_graph=with_graph, force=force)
 
     def ingest_url(self, url: str, depth: int = 1, max_pages: int = 10, enrich: bool = False) -> IngestStats:
         with self._operation(write=True):
+            load_writer_manifest(self.root)
             return self.pipeline.ingest_url(url, depth=depth, max_pages=max_pages, enrich=enrich)
 
     def index_uploaded_paths(
@@ -283,6 +290,7 @@ class LightStack:
         from .web.upload_staging import UploadError
 
         with self._operation(write=True):
+            load_writer_manifest(self.root)
             docs = []
             failures = 0
             bindings = preview_bindings or {}
@@ -370,7 +378,7 @@ class LightStack:
         )
         settings["database_names"] = sorted(self.cfg.databases)
         if self.cfg.index.lexical_profile != LEGACY_PROFILE:
-            settings["lexical_profile"] = self.cfg.index.lexical_profile
+            settings["index"] = self.cfg.index.model_dump(mode="json", exclude={"root"})
         payload = json.dumps(
             [revision, mode, top_k or self.cfg.agent.top_k, settings],
             sort_keys=True, separators=(",", ":"),
@@ -441,19 +449,42 @@ class LightStack:
         *,
         inspect_citations: bool = False,
         metadata_filter: MetadataFilter | None = None,
+        record_receipt: bool = False,
     ):
-        """Public entry: wraps the core stream with a trace id and audit persistence."""
+        """Public entry: wraps the core stream with a trace id and optional aggregate receipt."""
         import uuid
 
         trace_id = uuid.uuid4().hex[:16]
         events: list[dict] | None = [] if self.cfg.generation.trace_enabled else None
-        with self._operation():
+        receipt_context = (
+            capture_turn_receipt(
+                self.root, enabled=True, requested_route=mode,
+                profile=receipt_profile(
+                    lexical_profile=self.cfg.index.lexical_profile,
+                    offline=self.cfg.runtime.offline,
+                    reranking=self.cfg.rerank.provider not in {"none", "noop"},
+                    parallel_hybrid=self.cfg.agent.parallel_hybrid,
+                    diverse_evidence=self.cfg.agent.diverse_evidence,
+                ),
+            )
+            if record_receipt is True else nullcontext(None)
+        )
+        with self._operation(), receipt_context as receipt:
             revision = ready_corpus_revision(self.root) if inspect_citations else None
+            profile_seed = self._citation_profile_seed() if revision is not None else None
+            recorded_route: dict[str, Any] = {}
             persisted = False
             filter_options = {"metadata_filter": metadata_filter} if metadata_filter is not None else {}
             for event in self._stream_core(question, mode, top_k, use_cache, session_id, **filter_options):
+                if receipt is not None:
+                    observe_turn_event(receipt, event)
                 if event.get("type") in ("start", "done"):
                     event.setdefault("trace_id", trace_id)
+                if event.get("type") == "start" and profile_seed is not None:
+                    recorded_route = {
+                        "mode": event.get("mode"), "tools": event.get("tools"),
+                        "cached": bool(event.get("cached")),
+                    }
                 if events is not None:
                     events.append(event)
                     if event.get("type") == "done":
@@ -467,13 +498,49 @@ class LightStack:
                         step.get("tool") in _INSPECTABLE_TOOLS for step in event["steps"]
                     )
                 ):
-                    scope = self._citation_snapshots.publish(revision, event.get("citations"))
+                    profile_digest = None
+                    try:
+                        self._publication_guard.require()
+                        if profile_seed is not None and self._citation_profile_seed() == profile_seed:
+                            profile = {
+                                "config": profile_seed, "requested_mode": mode, "requested_top_k": top_k,
+                                "filter": metadata_filter.model_dump(mode="json") if metadata_filter is not None else None,
+                                "recorded_route": recorded_route, "steps": event["steps"],
+                            }
+                            if recorded_route.get("mode") in {"vector", "hybrid", "auto", "agentic"} and self._embeddings is not None:
+                                profile["effective_embedding_profile"] = embedding_profile(self.cfg, self._embeddings)
+                            profile_digest = hashlib.sha256(json.dumps(
+                                profile, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                            ).encode()).hexdigest()
+                    except (CorpusRecoveryRequired, TypeError, ValueError, OSError, AttributeError):
+                        pass
+                    scope = (
+                        self._citation_snapshots.publish(revision, event.get("citations"), profile_digest=profile_digest)
+                        if profile_digest is not None and ready_corpus_revision(self.root) == revision else None
+                    )
                     if scope is not None:
                         # This short-lived capability is never persisted in trace files.
                         event = {**event, "citation_scope": scope}
                 yield event
             if events is not None and not persisted:
                 self._persist_trace(trace_id, question, events)
+
+    def _citation_profile_seed(self) -> str | None:
+        """Digest resolved retrieval settings without serializing local paths into exports."""
+        try:
+            from .utils import tokenizer_profile
+
+            settings = self.cfg.model_dump(mode="json", include={
+                "mode", "runtime", "embedding", "llm", "rerank", "chunking", "ocr",
+                "agent", "generation", "cache", "graph",
+            })
+            settings["lexical_profile"] = self.cfg.index.lexical_profile
+            settings["tokenizer_profile"] = tokenizer_profile()
+            return hashlib.sha256(json.dumps(
+                settings, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+            ).encode()).hexdigest()
+        except (TypeError, ValueError, OSError):
+            return None
 
     def inspect_citation(self, scope: str, ref: str) -> dict | None:
         """Return the exact bounded excerpt from a completed turn, not a file read."""
@@ -488,6 +555,33 @@ class LightStack:
             if citation is not None and ready_corpus_revision(self.root) != revision:
                 raise CitationStale()
             return citation
+
+    def export_evidence_packet(self, scope: str, refs: list[str]) -> dict | None:
+        """Read one current recorded citation snapshot; never read source files or run a model."""
+        with self._operation():
+            try:
+                self._publication_guard.require()
+            except CorpusRecoveryRequired:
+                revision = None
+            else:
+                revision = ready_corpus_revision(self.root)
+            packet = self._citation_snapshots.packet(scope, refs, revision)
+            if packet is not None:
+                try:
+                    self._publication_guard.require()
+                except CorpusRecoveryRequired as exc:
+                    raise CitationStale() from exc
+                if ready_corpus_revision(self.root) != revision:
+                    raise CitationStale()
+            return packet
+
+    def source_inventory(self) -> dict[str, Any]:
+        """Read committed display-only source records, never original files."""
+        from .source_inventory import inspect_sources
+
+        with self._operation():
+            self._publication_guard.require()
+            return inspect_sources(self.root)
 
     def _persist_trace(self, trace_id: str, question: str, events: list[dict]) -> None:
         import json as _json
@@ -646,6 +740,7 @@ class LightStack:
         evidence_revision = ready_corpus_revision(self.root) if evidence_requested else None
         cache_requested = (
             stateless_cache and self.cfg.cache.enabled and mode != "sql" and not evidence_requested
+            and not (self.cfg.agent.author_linked_context and mode in EVIDENCE_CACHE_MODES)
         )
         embedding_allowed = True
         if (
@@ -933,6 +1028,17 @@ class LightStack:
             and not query_variants
             else None
         )
+        author_link_revision = None
+        if (
+            self.cfg.agent.author_linked_context and self.cfg.index.capture_cross_references
+            and self.cfg.index.capture_source_receipts and budget is not None
+            and mode in {"lexical", "vector", "hybrid"} and exact_identifier is None
+            and metadata_filter is None and not query_variants
+        ):
+            from .retrieval.query_expansion import query_expansion_eligible
+
+            if query_expansion_eligible(question):
+                author_link_revision = ready_corpus_revision(self.root)
         yield {"type": "start", "mode": mode, "tools": [f"{mode}_retrieval"],
                **({"metadata_filter": metadata_filter.model_dump(exclude_none=True)} if metadata_filter is not None else {}),
                **({"prompt_budget": budget.metadata()} if budget is not None else {})}
@@ -972,6 +1078,7 @@ class LightStack:
                 text = item.text if budget is not None else item.text[:2500]
                 supplemental = (
                     "Supplemental indexed context: " if item.origin == "context" else
+                    "Author-linked indexed context (the link itself is not proof): " if item.origin == "cross-reference" else
                     "Exploratory query-variant evidence (not proof by itself): " if item.origin == "query-expansion" else ""
                 )
                 context_blocks.append(f"[{ref}] {supplemental}{item.title} ({label})\n{text}")
@@ -1140,9 +1247,42 @@ class LightStack:
                     context_profile = HIERARCHY_PROFILE
             except Exception:
                 mark_degraded()
+        hierarchy_count = len(items) - len(ranked_items)
+        author_link_profile = None
+        author_linked_count = 0
+        if budget is not None and author_link_revision is not None and ranked_items and not degraded:
+            from .retrieval.stable_crossrefs import (
+                AUTHOR_LINK_PROFILE,
+                expand_stable_author_links,
+                read_committed_reference_manifest,
+            )
+
+            try:
+                linked = expand_stable_author_links(
+                    ranked_items, self.vector.context_anchors,
+                    lambda revision: read_committed_reference_manifest(self.root, revision),
+                    lambda: ready_corpus_revision(self.root),
+                    expected_revision=author_link_revision, already_delivered=items, on_degraded=mark_degraded,
+                )
+                selected_links = budget.select_segments(
+                    [entry.item for entry in linked],
+                    lambda selected: [compose([*items, *selected], extra_context, history_block)[0]],
+                )
+                if selected_links and ready_corpus_revision(self.root) == author_link_revision:
+                    items = [*items, *selected_links]
+                    author_link_profile = AUTHOR_LINK_PROFILE
+                    author_linked_count = len(selected_links)
+                elif selected_links:
+                    mark_degraded()
+            except Exception:
+                mark_degraded()
         synthesis, refs, citations = compose(items, extra_context, history_block)
-        original_refs = {ref for ref, item in zip(refs, items, strict=True) if item.origin != "query-expansion"}
+        original_refs = {
+            ref for ref, item in zip(refs[:len(ranked_items)], ranked_items, strict=True)
+            if item.origin != "query-expansion"
+        }
         variant_evidence = any(item.origin == "query-expansion" for item in items)
+        linked_evidence = author_linked_count > 0
 
         verdict = None
         if self.cfg.agent.evidence_grading and (items or (exact_identifier is None and metadata_filter is None)):
@@ -1175,8 +1315,12 @@ class LightStack:
             } if expansion_result is not None else {}),
             **({
                 "hierarchy_profile": context_profile, "ranked_count": len(ranked_items),
-                "supplemental_count": len(items) - len(ranked_items),
+                "supplemental_count": hierarchy_count,
             } if context_profile is not None else {}),
+            **({
+                "author_link_profile": author_link_profile, "ranked_count": len(ranked_items),
+                "author_linked_count": author_linked_count,
+            } if author_link_profile is not None else {}),
         }
 
         if not citations and (self.cfg.generation.verify_answers or exact_identifier is not None or metadata_filter is not None):
@@ -1197,6 +1341,17 @@ class LightStack:
         except Exception as e:
             log.warning("direct model request did not complete (%s)", type(e).__name__)
             result = None
+        if linked_evidence:
+            try:
+                self._publication_guard.require()
+                stable_links = ready_corpus_revision(self.root) == author_link_revision
+            except CorpusRecoveryRequired:
+                stable_links = False
+            if not stable_links:
+                yield {"type": "error", "code": "corpus_recovery_required", "message": "The linked corpus changed."}
+                yield {"type": "done", "answer": "", "citations": [], "steps": [], "error": "The linked corpus changed.",
+                       "error_code": "corpus_recovery_required", "retrieval_degraded": True}
+                return
         if result is None or result.finish_reason != "stop" or result.tool_calls:
             error = "Model request did not complete normally."
             yield {"type": "error", "message": error}
@@ -1205,9 +1360,9 @@ class LightStack:
             answer_text, citations, abstained = ground_answer(
                 result.content or "", citations,
                 require_citation=self.cfg.generation.verify_answers or exact_identifier is not None
-                or metadata_filter is not None or variant_evidence,
+                or metadata_filter is not None or variant_evidence or linked_evidence,
             )
-            if variant_evidence and not abstained and not any(citation.ref_id in original_refs for citation in citations):
+            if (variant_evidence or linked_evidence) and not abstained and not any(citation.ref_id in original_refs for citation in citations):
                 answer_text = "I couldn't ground this answer in the original query's indexed evidence."
                 citations, abstained = [], True
         steps = [{"step": 1, "tool": f"{mode}_retrieval", "args": {"top_k": top_k or self.cfg.agent.top_k}}]
@@ -1226,12 +1381,15 @@ class LightStack:
         self, question: str, mode: str = "auto", top_k: int | None = None, session_id: str | None = None,
         *, use_cache: bool = True,
         metadata_filter: MetadataFilter | None = None,
+        record_receipt: bool = False,
     ) -> Answer:
         from .types import Answer, Citation
 
         mode = (mode or "auto").lower()
         answer_text, citations, steps = "", [], []
-        options = {"metadata_filter": metadata_filter} if metadata_filter is not None else {}
+        options: dict[str, Any] = {"metadata_filter": metadata_filter} if metadata_filter is not None else {}
+        if record_receipt is True:
+            options["record_receipt"] = True
         for event in self.stream_query(question, mode=mode, top_k=top_k, session_id=session_id, use_cache=use_cache, **options):
             if event["type"] == "done":
                 answer_text = event.get("answer", "")
@@ -1289,6 +1447,12 @@ class LightStack:
         mark_corpus_revision(self.root, ready=False)
         self.lexical.clear()
         self.vector.clear()
+        # Never remove the journal or publish ready when a native clear
+        # silently leaves any data behind. A partial reset remains dirty.
+        for name in ("lexical", "vector"):
+            native = self.root / name
+            if native.is_symlink() or (native.exists() and (not native.is_dir() or any(native.iterdir()))):
+                raise LightStackError("Native index reset is incomplete; original journal retained.")
         from .embedding_reuse import CACHE_FILENAME
 
         # This derived local data belongs to the index even when the optional

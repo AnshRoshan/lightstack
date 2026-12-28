@@ -1,8 +1,9 @@
 const vm=require('node:vm'); const assert=require('node:assert/strict');
 const fs=require('node:fs'); const path=require('node:path');
+const {webcrypto,createHash}=require('node:crypto');
 const html=fs.readFileSync(path.join(__dirname,'../src/lightstack/web/static/index.html'),'utf8');
 const js=html.split('<script>')[1].split('</script>')[0].replace(/boot\(\);\s*$/, '');
-const calls=[];const prompts=[];let fetchImpl;
+const calls=[];const prompts=[];const downloads=[];const blobs=new Map();let fetchImpl;
 class Node {
  constructor(name=''){this.name=name;this.children=[];this.dataset={};this.style={};this.listeners={};this.className='';this.classList={add(){},remove(){}};this._text='';this._html='';this.setHTML=0;this.value='auto';this.disabled=false;this.scrollTop=0;this.scrollHeight=0;}
  set textContent(v){this._text=String(v);this._html=this._text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
@@ -15,19 +16,21 @@ class Node {
  addEventListener(name,fn){this.listeners[name]=fn}
  setAttribute(){}
  focus(){this.focused=true}
+ click(){downloads.push({name:this.download,blob:blobs.get(this.href)})}
+ remove(){}
  insertAdjacentHTML(_,s){this._html+=s}
  querySelector(s){if(s==='.bubble'){if(!this.bubble){this.bubble=new Node('bubble');bubbles.push(this.bubble)}return this.bubble} if(s==='.trace:last-of-type')return this.children.filter(x=>x.className==='trace').at(-1)||null;return null}
 }
-const map={};const bubbles=[];for(const s of ['#messages','#srcList','#mode','#status','#sysInfo','#modeDesc','#ask','#q','#send','#btnIndex','#idxLog','#idxPaths','#idxRecursive','#idxEnrich','#idxGraph','#btnCrawl','#crawlLog','#crawlUrl','#crawlDepth','#crawlMax','#citationInspector','#citationHeading','#citationDetail','#citationBack','#uploadFiles','#uploadAvailability','#uploadDrop','#uploadSelected','#uploadQueue','#uploadPreview','#uploadLog','#stageUploads','#indexUploads','#metadataFilters','#filterSummary','#filterError','#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel'])map[s]=new Node(s);
+const map={};const bubbles=[];for(const s of ['#messages','#srcList','#mode','#status','#sysInfo','#modeDesc','#ask','#q','#send','#btnIndex','#idxLog','#idxPaths','#idxRecursive','#idxEnrich','#idxGraph','#btnCrawl','#crawlLog','#crawlUrl','#crawlDepth','#crawlMax','#citationInspector','#citationHeading','#citationDetail','#citationBack','#packetSelection','#packetToggle','#packetExport','#packetMessage','#uploadFiles','#uploadAvailability','#uploadDrop','#uploadSelected','#uploadQueue','#uploadPreview','#uploadLog','#stageUploads','#indexUploads','#metadataFilters','#filterSummary','#filterError','#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel','#sourceInventoryPicker','#sourceInventoryStatus','#refreshSourceInventory','#addInventorySource'])map[s]=new Node(s);
 for(const s of ['#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel'])map[s].value='';
-const document={querySelector:s=>map[s]||new Node(s),querySelectorAll:()=>[],createElement:()=>new Node(),createTextNode:s=>{const n=new Node('text');n.textContent=s;return n},getElementById:()=>null};
+const document={body:new Node('body'),querySelector:s=>map[s]||new Node(s),querySelectorAll:()=>[],createElement:()=>new Node(),createTextNode:s=>{const n=new Node('text');n.textContent=s;return n},getElementById:()=>null};
 const storage=new Map();const localStorage={getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)};
-const context={document,localStorage,crypto:{randomUUID:()=> 'session'},fetch:(...a)=>{calls.push(a);return fetchImpl(...a)},prompt:s=>{prompts.push(s);return 'TEST-TOKEN'},TextDecoder,JSON,Number,String,Array,Object,Error,console};context.globalThis=context;
-vm.runInNewContext(js+'\nglobalThis.api={ask,boot,authorizedFetch,renderSources,refreshUploads,readMetadataFilter};',context);
+const context={document,localStorage,crypto:{randomUUID:()=> 'session',subtle:webcrypto.subtle},fetch:(...a)=>{calls.push(a);return fetchImpl(...a)},prompt:s=>{prompts.push(s);return 'TEST-TOKEN'},TextDecoder,TextEncoder,Blob,Uint8Array,URL:{createObjectURL:blob=>{const url='blob:local-'+(downloads.length+1);blobs.set(url,blob);return url},revokeObjectURL:url=>blobs.delete(url)},setTimeout:fn=>fn(),JSON,Number,String,Array,Object,Error,console};context.globalThis=context;
+vm.runInNewContext(js+'\nglobalThis.api={ask,boot,authorizedFetch,renderSources,refreshUploads,readMetadataFilter,refreshSourceInventory,inspectCitation};',context);
 const response=(status,contentType='application/json',body='')=>({status,ok:status>=200&&status<300,headers:{get:()=>contentType},body:contentType.startsWith('text/event-stream')?{getReader:()=>{let sent=false;return {read:async()=>{if(sent)return {done:true};sent=true;return {done:false,value:new TextEncoder().encode(body)}}}}}:null,json:async()=>JSON.parse(body||'{}')});
 (async()=>{
  let statusCalls=0;fetchImpl=async(path,opts)=>{if(path==='/api/modes')return response(200,'application/json',JSON.stringify([{id:'auto',description:'auto'}]));if(path==='/api/status'){statusCalls++;if(statusCalls===1)return response(401);assert.equal(opts.headers.Authorization,'Bearer TEST-TOKEN');return response(200,'application/json',JSON.stringify({mode:'<img>',llm:{provider:'p',model:'m'},vector_chunks:2}))}throw Error(path)};
- await context.api.boot();assert.equal(statusCalls,2);assert.equal(prompts.length,1);assert.ok(map['#status'].textContent.includes('<img>'));assert.equal(map['#status'].setHTML,0);assert.equal(map['#sysInfo'].setHTML,0);
+ await context.api.boot();assert.ok(!calls.some(([url])=>url==='/api/sources'));assert.equal(statusCalls,2);assert.equal(prompts.length,1);assert.ok(map['#status'].textContent.includes('<img>'));assert.equal(map['#status'].setHTML,0);assert.equal(map['#sysInfo'].setHTML,0);
  const event=(x)=>'data: '+JSON.stringify(x)+'\n\n';
  fetchImpl=async(path,opts)=>{assert.equal(path,'/api/query');assert.equal(opts.headers.Authorization,'Bearer TEST-TOKEN');return response(200,'text/event-stream; charset=utf-8',event({type:'answer',delta:'draft'})+event({type:'done',answer:'final safe',citations:[{ref_id:'S1',title:'<script>oops</script>',source:'src',snippet:'safe'}]})+event({type:'answer',delta:'evil later'}))};
  await context.api.ask('q');assert.equal(bubbles.at(-1).textContent,'final safe');assert.equal(map['#srcList'].children.length,1);assert.equal(map['#srcList'].children[0].children[0].children[1].textContent,'<script>oops</script>');
@@ -86,6 +89,29 @@ const response=(status,contentType='application/json',body='')=>({status,ok:stat
  await pendingOlder;
  assert.ok(map['#citationDetail'].textContent.includes(newScope));
  assert.ok(!map['#citationDetail'].textContent.includes(oldScope));
+ assert.ok(map['#packetSelection'].textContent.includes('S1'));
+ fetchImpl=async(path)=>{assert.equal(path,'/api/citations/'+newScope+'/S2');return response(200,'application/json',JSON.stringify({scope:newScope,kind:'recorded_excerpt',citation:{...citations(newScope)[0],ref_id:'S2'}}))};
+ await context.api.inspectCitation(newScope,'S2',newer);
+ assert.ok(map['#packetSelection'].textContent.includes('S1'));
+ map['#packetToggle'].listeners.click();
+ assert.ok(map['#packetSelection'].textContent.includes('S2'));
+ const hash=value=>createHash('sha256').update(value).digest('hex');
+ const sortObject=value=>Array.isArray(value)?value.map(sortObject):value&&typeof value==='object'?
+   Object.fromEntries(Object.keys(value).sort().map(k=>[k,sortObject(value[k])])):value;
+ const canonical=value=>JSON.stringify(sortObject(value)).replace(/[\u007f-\uffff]/g,c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'));
+ const packet={version:'lightstack-recorded-evidence/v1',scope_fingerprint:hash('lightstack-evidence-turn/v1\0'+newScope),corpus_revision:'ready:'+'c'.repeat(32),recorded_profile_digest:'d'.repeat(64),notice:'Partial evidence packet: selected recorded excerpts only, not a complete answer. Recorded excerpt; original not checked. Document excerpts may contain sensitive content; review before sharing.',integrity:'sha256-canonical-json-v1 (not a signature)',evidence:['S1','S2'].map(ref=>({ref_id:ref,source_id:'D1',source_display:'sample.pdf',source_display_kind:'filename-only',locator:{kind:'page',page:2},excerpt:'é😀\u007f <img>'}))};
+ packet.packet_digest=hash(canonical(packet));
+ fetchImpl=async(path,opts)=>{assert.equal(path,'/api/evidence-packet');assert.deepEqual(JSON.parse(opts.body),{scope:newScope,refs:['S1','S2']});return response(200,'application/json',JSON.stringify(packet))};
+ assert.equal(downloads.length,0);
+ await map['#packetExport'].listeners.click();
+ assert.equal(downloads.length,1);
+ assert.equal(downloads[0].name,'lightstack-evidence.json');
+ assert.equal(JSON.parse(await downloads[0].blob.text()).scope_fingerprint,packet.scope_fingerprint);
+ assert.ok(!((await downloads[0].blob.text()).includes(newScope)));
+ packet.evidence[0].excerpt='tampered';
+ await map['#packetExport'].listeners.click();
+ assert.equal(downloads.length,1);
+ assert.ok(map['#packetMessage'].textContent.includes('could not be verified'));
 
  map['#idxPaths'].value='fixture.docx';
  fetchImpl=async(path)=>{assert.equal(path,'/api/index');return response(200,'application/json',JSON.stringify({ok:true,indexed:1,skipped:0,chunks:1,partial_sources:1,textless_pdf_pages:0,warnings:['Office image content not extracted <img>']}))};
@@ -176,6 +202,61 @@ const response=(status,contentType='application/json',body='')=>({status,ok:stat
  await context.api.ask('filtered query',filter);
  assert.ok(bubbles.at(-1).textContent.includes('Metadata-filtered retrieval unavailable'));
  assert.ok(!bubbles.at(-1).textContent.includes('unsafe'));
+
+ // Manual inventory refresh is authenticated, display-only, and not a query.
+ const inventoryReport={scope:'committed_manifest_only',state:'ready',source_count:2,sources:[
+   {doc_id:'doc-C',display_name:'fixture.pdf',display_title:'<img>title',declared_chunks:3,extraction:{status:'known_partial'}},
+   {doc_id:'doc-D',display_name:'same.pdf',display_title:'same.pdf',declared_chunks:1,extraction:{status:'unknown'}},
+ ]};
+ const beforeInventoryCalls=calls.length;
+ fetchImpl=async(url,opts)=>{
+   assert.equal(url,'/api/sources');assert.equal(opts.headers.Authorization,'Bearer TEST-TOKEN');
+   return response(200,'application/json',JSON.stringify(inventoryReport));
+ };
+ await map['#refreshSourceInventory'].listeners.click();
+ assert.equal(calls.length,beforeInventoryCalls+1);
+ assert.equal(map['#sourceInventoryPicker'].children.length,3);
+ const inventoryOption=map['#sourceInventoryPicker'].children[1];
+ assert.equal(inventoryOption.value,'doc-C');assert.ok(inventoryOption.textContent.includes('<img>title'));
+ assert.ok(inventoryOption.textContent.includes('known partial extraction'));assert.equal(inventoryOption.setHTML,0);
+ map['#sourceInventoryPicker'].value='doc-C';map['#sourceInventoryPicker'].listeners.change();
+ assert.equal(map['#addInventorySource'].disabled,false);
+ map['#addInventorySource'].listeners.click();
+ assert.equal(map['#filterDocs'].value,'docB, docA, doc-C');assert.equal(map['#mode'].value,'hybrid');
+ assert.equal(calls.length,beforeInventoryCalls+1);assert.ok(map['#filterSummary'].textContent.includes('configured'));
+ map['#addInventorySource'].listeners.click();assert.ok(map['#filterError'].textContent.includes('already selected'));
+ map['#sourceInventoryPicker'].value='../private';map['#sourceInventoryPicker'].listeners.change();
+ assert.equal(map['#addInventorySource'].disabled,true);map['#addInventorySource'].listeners.click();
+ assert.equal(map['#filterDocs'].value,'docB, docA, doc-C');
+ map['#filterDocs'].value=Array.from({length:16},(_,i)=>'id'+i).join(',');
+ map['#sourceInventoryPicker'].value='doc-D';map['#sourceInventoryPicker'].listeners.change();map['#addInventorySource'].listeners.click();
+ assert.ok(map['#filterError'].textContent.includes('At most 16'));
+ map['#filterDocs'].value='doc-C';
+
+ // An older response cannot repopulate a picker after a newer disabled/failing refresh.
+ let releaseInventory;
+ fetchImpl=async()=>new Promise(resolve=>{releaseInventory=resolve});
+ const oldInventory=context.api.refreshSourceInventory();
+ fetchImpl=async()=>response(404);
+ await context.api.refreshSourceInventory();
+ releaseInventory(response(200,'application/json',JSON.stringify(inventoryReport)));
+ await oldInventory;
+ assert.ok(map['#sourceInventoryStatus'].textContent.includes('disabled'));
+ assert.equal(map['#sourceInventoryPicker'].children.length,1);
+ assert.equal(map['#filterDocs'].value,'doc-C');
+
+ fetchImpl=async()=>response(200,'application/json',JSON.stringify(inventoryReport));
+ await context.api.refreshSourceInventory();
+ fetchImpl=async(url)=>{assert.equal(url,'/api/index');return response(200,'application/json',JSON.stringify({ok:true,indexed:1,skipped:0,chunks:2}))};
+ await map['#btnIndex'].listeners.click();
+ assert.ok(map['#sourceInventoryStatus'].textContent.includes('may have changed'));
+ assert.equal(map['#sourceInventoryPicker'].disabled,true);
+ assert.equal(map['#filterDocs'].value,'doc-C');
+
+ fetchImpl=async()=>response(200,'application/json',JSON.stringify({...inventoryReport,sources:[inventoryReport.sources[0],{...inventoryReport.sources[1],doc_id:'../private'}]}));
+ await context.api.refreshSourceInventory();
+ assert.equal(map['#sourceInventoryPicker'].children.length,1);
+ assert.ok(map['#sourceInventoryStatus'].textContent.includes('unavailable'));
 
  fetchImpl=async()=>response(500,'application/json','{"detail":"SECRET"}');await context.api.ask('q2');assert.equal(bubbles.at(-1).textContent,'Query unavailable. Check the local server logs.');assert.equal(map['#srcList'].children.length,0);
  fetchImpl=async()=>response(200,'text/event-stream',event({type:'error',message:'SECRET'}));await context.api.ask('q3');assert.equal(bubbles.at(-1).textContent,'Query failed. Check the local server logs.');

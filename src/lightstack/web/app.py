@@ -23,7 +23,9 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ..citation_inspection import CitationStale
 from ..config import ServerConfig
+from ..evidence_packet import MAX_PACKET_REFS, EvidencePacketError
 from ..metadata_filters import MetadataFilter
+from ..publication_guard import CorpusRecoveryRequired
 from ..service import ALL_MODES, LightStack, ServiceBusy
 from ..utils import get_logger
 from .upload_preview import MAX_PREVIEW_FILE_BYTES, preview_staged_upload
@@ -34,6 +36,11 @@ log = get_logger("lightstack.web")
 _QUERY_ERROR = "Query failed. Check the local server logs."
 _BUSY_ERROR = "The index is busy. Retry after the current operation finishes."
 _FILTER_ERROR = "Metadata-filtered retrieval unavailable. Narrow the filter or check index readiness."
+_RECOVERY_ERROR = "The indexed corpus needs recovery. Use index-doctor or the read-only recovery plan before querying."
+_QUERY_PUBLIC_ERRORS = {
+    "metadata_filter_unavailable": _FILTER_ERROR,
+    "corpus_recovery_required": _RECOVERY_ERROR,
+}
 _PUBLIC_API = frozenset({"/api/docs", "/api/modes"})
 
 
@@ -77,6 +84,14 @@ class UploadIndexRequest(BaseModel):
 class UploadSelectionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     upload_id: UploadID
+
+
+class EvidencePacketRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$", min_length=32, max_length=32)]
+    refs: list[Annotated[str, StringConstraints(pattern=r"^S[1-9][0-9]{0,5}$", max_length=7)]] = Field(
+        min_length=1, max_length=MAX_PACKET_REFS,
+    )
 
 
 def _loopback_ip(host: str) -> bool:
@@ -266,6 +281,25 @@ def create_app(service: LightStack | None = None) -> FastAPI:
             log.exception("status failed")
             raise HTTPException(500, "Status unavailable. Check the local server logs.") from e
 
+    @app.get("/api/sources")
+    def source_inventory(request: Request) -> JSONResponse:
+        from ..publication_guard import CorpusRecoveryRequired
+        from ..source_inventory import InventoryUnavailable
+
+        if not server.source_inventory_enabled:
+            return _error(404, "Indexed source inventory is disabled.")
+        if request.query_params:
+            return _error(400, "Source inventory accepts no paths or query parameters.")
+        try:
+            report = svc.source_inventory()
+        except ServiceBusy:
+            return _error(409, _BUSY_ERROR)
+        except (InventoryUnavailable, CorpusRecoveryRequired):
+            return _error(409, "Indexed source inventory unavailable. Check corpus readiness.")
+        except Exception:
+            return _error(500, "Indexed source inventory unavailable. Check the local index.")
+        return JSONResponse(report, headers={"Cache-Control": "no-store"})
+
     @app.post("/api/index")
     def index(req: IndexRequest) -> dict[str, Any]:
         if server.uploads_enabled:
@@ -290,6 +324,8 @@ def create_app(service: LightStack | None = None) -> FastAPI:
             return {"ok": stats.failed == 0, **result}
         except ServiceBusy as e:
             raise HTTPException(409, _BUSY_ERROR) from e
+        except CorpusRecoveryRequired as e:
+            raise HTTPException(409, _RECOVERY_ERROR) from e
         except Exception as e:
             log.exception("index failed")
             raise HTTPException(500, "Indexing failed. Check the local server logs.") from e
@@ -359,6 +395,8 @@ def create_app(service: LightStack | None = None) -> FastAPI:
             raise HTTPException(409, _BUSY_ERROR) from e
         except UploadError:
             raise
+        except CorpusRecoveryRequired as e:
+            raise HTTPException(409, _RECOVERY_ERROR) from e
         except Exception as e:
             log.warning("staged upload indexing failed (%s)", type(e).__name__)
             raise HTTPException(500, "Upload indexing failed. Check the local server logs.") from e
@@ -373,6 +411,8 @@ def create_app(service: LightStack | None = None) -> FastAPI:
             return {"ok": stats.failed == 0, **result}
         except ServiceBusy as e:
             raise HTTPException(409, _BUSY_ERROR) from e
+        except CorpusRecoveryRequired as e:
+            raise HTTPException(409, _RECOVERY_ERROR) from e
         except Exception as e:
             log.exception("crawl failed")
             raise HTTPException(500, "Crawl failed. Check the local server logs.") from e
@@ -395,15 +435,17 @@ def create_app(service: LightStack | None = None) -> FastAPI:
             try:
                 for event in events:
                     if event.get("type") == "error":
-                        event = (
-                            {"type": "error", "code": "metadata_filter_unavailable", "message": _FILTER_ERROR}
-                            if event.get("code") == "metadata_filter_unavailable" else {"type": "error", "message": _QUERY_ERROR}
-                        )
+                        code = event.get("code")
+                        message = _QUERY_PUBLIC_ERRORS.get(code, _QUERY_ERROR) if isinstance(code, str) else _QUERY_ERROR
+                        event = {"type": "error", "message": message}
+                        if isinstance(code, str) and code in _QUERY_PUBLIC_ERRORS:
+                            event["code"] = code
                     elif event.get("type") == "done" and event.get("error"):
-                        event = {
-                            "type": "done", "answer": "", "citations": [], "steps": [],
-                            "error": _FILTER_ERROR if event.get("code") == "metadata_filter_unavailable" else _QUERY_ERROR,
-                        }
+                        code = event.get("error_code") or event.get("code")
+                        message = _QUERY_PUBLIC_ERRORS.get(code, _QUERY_ERROR) if isinstance(code, str) else _QUERY_ERROR
+                        event = {"type": "done", "answer": "", "citations": [], "steps": [], "error": message}
+                        if isinstance(code, str) and code in _QUERY_PUBLIC_ERRORS:
+                            event["error_code"] = code
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
             except ServiceBusy:
                 yield f"data: {json.dumps({'type': 'error', 'message': _BUSY_ERROR})}\n\n"
@@ -431,6 +473,22 @@ def create_app(service: LightStack | None = None) -> FastAPI:
         if result is None:
             raise HTTPException(404, "This citation excerpt is unavailable or expired.")
         return {"scope": scope, "kind": "recorded_excerpt", "citation": result}
+
+    @app.post("/api/evidence-packet")
+    def evidence_packet(req: EvidencePacketRequest) -> JSONResponse:
+        try:
+            packet = svc.export_evidence_packet(req.scope, req.refs)
+        except ServiceBusy as e:
+            raise HTTPException(409, _BUSY_ERROR) from e
+        except CitationStale as e:
+            raise HTTPException(410, "The indexed corpus changed; these excerpts are stale.") from e
+        except EvidencePacketError as e:
+            raise HTTPException(e.status, str(e)) from e
+        if packet is None:
+            raise HTTPException(404, "Recorded evidence is unavailable or expired for this answer.")
+        return JSONResponse(packet, headers={
+            "Cache-Control": "no-store", "Content-Disposition": 'attachment; filename="lightstack-evidence.json"',
+        })
 
     static_dir = Path(__file__).parent / "static"
     app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="ui")

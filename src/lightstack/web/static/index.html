@@ -63,6 +63,10 @@
   .filter-inputs input,.filter-inputs select { min-width:0; padding:6px; color:var(--text); background:var(--panel);
                                              border:1px solid var(--border2); border-radius:5px; }
   #filterError { color:var(--amber); font-size:12px; margin:5px 0; }
+  #sourceInventoryStatus { grid-column:1/-1; margin:0; }
+  .filter-inputs button { min-width:0; padding:6px; color:var(--text); background:var(--panel);
+                          border:1px solid var(--border2); border-radius:5px; cursor:pointer; }
+  .filter-inputs button:disabled { opacity:.5; cursor:default; }
   button.primary { background:linear-gradient(135deg,#78a5ff,#af8bfa); border:none; color:#111;
        border-radius:12px; padding:0 20px; font-size:14.5px; font-weight:600; cursor:pointer; }
   button.primary:disabled { opacity:.5; cursor:default; }
@@ -152,6 +156,12 @@
       <p class="kv">Explicit lexical, vector or hybrid mode only. Uses indexed chunk metadata, not file paths. Filtered queries are independent of previous chat turns.</p>
       <div class="filter-inputs">
         <label>Document IDs (comma-separated)<input type="text" id="filterDocs" placeholder="Exact IDs from index manifest"></label>
+        <label>Indexed source picker
+          <select id="sourceInventoryPicker" disabled><option value="">Refresh inventory first</option></select>
+        </label>
+        <button type="button" id="refreshSourceInventory">Refresh indexed sources</button>
+        <button type="button" id="addInventorySource" disabled>Add exact document ID</button>
+        <p id="sourceInventoryStatus" class="kv" role="status" aria-live="polite">Optional manifest-only inventory; refresh explicitly. Counts are indexed declarations, not source verification.</p>
         <label>Location kind<select id="filterKind"><option value="">Any</option><option value="page">Page</option><option value="slide">Slide</option><option value="section">Section</option><option value="sheet">Sheet</option><option value="csv">CSV</option></select></label>
         <label>Start page/slide/row<input type="number" min="1" id="filterStart"></label>
         <label>End page/slide/row<input type="number" min="1" id="filterEnd"></label>
@@ -177,6 +187,11 @@
       <section id="citationInspector" aria-labelledby="citationHeading" hidden>
         <h3 id="citationHeading" class="sec" tabindex="-1">Evidence from selected answer</h3>
         <p id="citationDetail" role="status" aria-live="polite"></p>
+        <p class="kv">Export selected recorded excerpts from this answer only. Original files and answer text are not included.</p>
+        <p id="packetSelection" class="kv">No excerpts selected.</p>
+        <button id="packetToggle" type="button" disabled>Add this citation</button>
+        <button id="packetExport" type="button" disabled>Download evidence JSON</button>
+        <p id="packetMessage" role="status" aria-live="polite"></p>
         <button id="citationBack" type="button">Return to citation</button>
       </section>
       <h3 class="sec">Retrieved sources (latest answer)</h3><div id="srcList" style="color:var(--dim);font-size:13px;">Nothing yet.</div>
@@ -391,6 +406,94 @@ const validCitationRef = ref => typeof ref === 'string' && /^S[1-9][0-9]{0,5}$/.
 const validCitationScope = scope => typeof scope === 'string' && /^[a-f0-9]{32}$/.test(scope);
 let citationRequest = 0;
 let citationTrigger = null;
+let packetScope = null;
+let inspectedPacketRef = null;
+let packetActive = false;
+let packetBusy = false;
+const packetRefs = new Set();
+
+function updatePacketControls() {
+  $('#packetToggle').disabled = !packetActive || packetBusy || !inspectedPacketRef;
+  $('#packetToggle').textContent = packetRefs.has(inspectedPacketRef) ? 'Remove this citation' : 'Add this citation';
+  $('#packetExport').disabled = !packetActive || packetBusy || !packetRefs.size;
+  $('#packetSelection').textContent = packetActive && packetRefs.size ?
+    'Selected from this answer: ' + Array.from(packetRefs).join(', ') : 'No excerpts selected.';
+}
+function selectPacketRef() {
+  if (!packetActive || packetBusy || !validCitationRef(inspectedPacketRef)) return;
+  if (packetRefs.has(inspectedPacketRef)) packetRefs.delete(inspectedPacketRef);
+  else if (packetRefs.size < 16) packetRefs.add(inspectedPacketRef);
+  else {
+    $('#packetMessage').textContent = 'Select at most 16 recorded excerpts per packet.';
+    return;
+  }
+  $('#packetMessage').textContent = '';
+  updatePacketControls();
+}
+function canonicalPacketJSON(value) {
+  if (Array.isArray(value)) return '[' + value.map(canonicalPacketJSON).join(',') + ']';
+  if (value !== null && typeof value === 'object') {
+    return '{' + Object.keys(value).sort().map(key => canonicalPacketJSON(key) + ':' + canonicalPacketJSON(value[key])).join(',') + '}';
+  }
+  return JSON.stringify(value).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4,'0'));
+}
+async function packetSha256(text) {
+  if (!crypto.subtle) throw new Error('Local digest unavailable');
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2,'0')).join('');
+}
+async function exportSelectedPacket() {
+  if (!packetActive || packetBusy || !validCitationScope(packetScope) || !packetRefs.size) return;
+  const scope = packetScope;
+  const refs = Array.from(packetRefs).sort((a,b) => Number(a.slice(1)) - Number(b.slice(1)));
+  const request = citationRequest;
+  packetBusy = true;
+  updatePacketControls();
+  $('#packetMessage').textContent = 'Preparing recorded evidence packet…';
+  try {
+    const response = await authorizedFetch('/api/evidence-packet', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({scope, refs}),
+    });
+    if (request !== citationRequest) return;
+    if (!response.ok) {
+      $('#packetMessage').textContent = response.status === 410 ? 'The indexed corpus changed; this packet is stale.' :
+        response.status === 404 ? 'Recorded excerpts are unavailable or expired.' :
+        response.status === 413 ? 'Packet too large; select fewer excerpts.' : 'Evidence packet unavailable. Retry.';
+      return;
+    }
+    const packet = await response.json();
+    if (request !== citationRequest) return;
+    const expectedScope = await packetSha256('lightstack-evidence-turn/v1\0' + scope);
+    const selected = Array.isArray(packet.evidence) ? packet.evidence.map(row => row.ref_id) : [];
+    if (packet.version !== 'lightstack-recorded-evidence/v1' || packet.scope_fingerprint !== expectedScope ||
+        Object.hasOwn(packet, 'scope') || JSON.stringify(selected) !== JSON.stringify(refs) ||
+        typeof packet.packet_digest !== 'string' || !/^[a-f0-9]{64}$/.test(packet.packet_digest)) {
+      throw new Error('Invalid packet');
+    }
+    const payload = {...packet};
+    delete payload.packet_digest;
+    if (await packetSha256(canonicalPacketJSON(payload)) !== packet.packet_digest) throw new Error('Packet integrity mismatch');
+    if (request !== citationRequest) return;
+    const url = URL.createObjectURL(new Blob([JSON.stringify(packet, null, 2)], {type:'application/json'}));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'lightstack-evidence.json';
+    document.body.appendChild(link);
+    try { link.click(); }
+    finally {
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    $('#packetMessage').textContent = 'Downloaded local evidence JSON. Review sensitive excerpts before sharing; digest is not a signature.';
+  } catch {
+    if (request === citationRequest) $('#packetMessage').textContent = 'Evidence packet could not be verified or downloaded locally.';
+  } finally {
+    packetBusy = false;
+    updatePacketControls();
+  }
+}
+$('#packetToggle').addEventListener('click', selectPacketRef);
+$('#packetExport').addEventListener('click', exportSelectedPacket);
 
 async function inspectCitation(scope, ref, trigger) {
   const request = ++citationRequest;
@@ -398,6 +501,10 @@ async function inspectCitation(scope, ref, trigger) {
   activatePane('sources');
   const panel = $('#citationInspector'), detail = $('#citationDetail');
   panel.hidden = false;
+  packetActive = false;
+  inspectedPacketRef = null;
+  $('#packetMessage').textContent = '';
+  updatePacketControls();
   $('#citationHeading').focus();
   detail.textContent = 'Loading recorded excerpt…';
   if (!validCitationRef(ref) || !validCitationScope(scope)) {
@@ -424,12 +531,23 @@ async function inspectCitation(scope, ref, trigger) {
     detail.textContent = '[' + ref + '] ' + String(c.title || '(untitled)') + '\n' + String(c.source || '') +
       '\n' + citationLocation(c.locator) + '\n\nRecorded indexed excerpt from that answer (original file not checked):\n' +
       String(c.snippet || '');
+    if (packetScope !== scope) {
+      packetScope = scope;
+      packetRefs.clear();
+      packetRefs.add(ref);
+    }
+    inspectedPacketRef = ref;
+    packetActive = true;
+    updatePacketControls();
   } catch {
     if (request === citationRequest) detail.textContent = 'Citation inspection is unavailable.';
   }
 }
 function closeCitation() {
   ++citationRequest;
+  packetActive = false;
+  inspectedPacketRef = null;
+  updatePacketControls();
   $('#citationInspector').hidden = true;
   $('#citationDetail').textContent = '';
   if (citationTrigger && citationTrigger.isConnected !== false) citationTrigger.focus();
@@ -539,13 +657,11 @@ async function ask(question, metadataFilter = null) {
         } else if (ev.type === 'error') {
           closeTrace();
           failed = true;
-          bubble.textContent = ev.code === 'metadata_filter_unavailable' ?
-            'Metadata-filtered retrieval unavailable. Narrow the filter or check index readiness.' :
-            'Query failed. Check the local server logs.';
+          bubble.textContent = safeQueryError(ev.code);
         } else if (ev.type === 'done') {
           closeTrace();
           finished = true;
-          bubble.textContent = ev.error ? 'Query failed. Check the local server logs.' : String(ev.answer ?? '');
+          bubble.textContent = ev.error ? safeQueryError(ev.error_code) : String(ev.answer ?? '');
           renderSources(ev.citations, ev.citation_scope);
           linkCitations(bubble, ev.citations, ev.citation_scope);
           if (!ev.error && ev.cached) {
@@ -563,6 +679,116 @@ async function ask(question, metadataFilter = null) {
     busy = false; $('#send').disabled = false;
   }
 }
+
+function safeQueryError(code) {
+  if (code === 'metadata_filter_unavailable') return 'Metadata-filtered retrieval unavailable. Narrow the filter or check index readiness.';
+  if (code === 'corpus_recovery_required') return 'The indexed corpus needs recovery. Use index-doctor or the read-only recovery plan before querying.';
+  return 'Query failed. Check the local server logs.';
+}
+
+let inventoryGeneration = 0;
+let availableInventoryIds = new Set();
+const inventoryIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
+function clearSourceInventory(message) {
+  availableInventoryIds = new Set();
+  const picker = $('#sourceInventoryPicker');
+  picker.replaceChildren();
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = 'Refresh inventory first';
+  picker.appendChild(placeholder);
+  picker.value = '';
+  picker.disabled = true;
+  $('#addInventorySource').disabled = true;
+  $('#sourceInventoryStatus').textContent = message;
+}
+function invalidateSourceInventory() {
+  inventoryGeneration++;
+  clearSourceInventory('Indexed sources may have changed. Refresh inventory before selecting.');
+  $('#refreshSourceInventory').disabled = false;
+}
+async function refreshSourceInventory() {
+  const generation = ++inventoryGeneration;
+  const refresh = $('#refreshSourceInventory');
+  refresh.disabled = true;
+  clearSourceInventory('Checking committed indexed sources…');
+  try {
+    const response = await authorizedFetch('/api/sources');
+    if (generation !== inventoryGeneration) return;
+    if (response.status === 404) {
+      clearSourceInventory('Indexed source inventory is disabled on this server.');
+      return;
+    }
+    if (!response.ok) {
+      clearSourceInventory(response.status === 401 ? 'Authentication required.' :
+        'Indexed source inventory unavailable. Check corpus readiness.');
+      return;
+    }
+    const report = await response.json();
+    if (generation !== inventoryGeneration) return;
+    if (report.state !== 'ready' || report.scope !== 'committed_manifest_only' ||
+        !Array.isArray(report.sources) || report.sources.length > 5000 ||
+        report.source_count !== report.sources.length) throw new Error('Invalid inventory');
+    const seen = new Set();
+    const rows = report.sources;
+    for (const row of rows) {
+      if (!row || typeof row.doc_id !== 'string' || !inventoryIdPattern.test(row.doc_id) || seen.has(row.doc_id) ||
+          typeof row.display_name !== 'string' || typeof row.display_title !== 'string' ||
+          Array.from(row.display_name).length > 160 || Array.from(row.display_title).length > 160 ||
+          !Number.isSafeInteger(row.declared_chunks) || row.declared_chunks < 0 ||
+          !row.extraction || !['known_partial','no_known_gaps','unknown','invalid'].includes(row.extraction.status)) {
+        throw new Error('Invalid inventory record');
+      }
+      seen.add(row.doc_id);
+    }
+    const picker = $('#sourceInventoryPicker');
+    for (const row of rows) {
+      const option = document.createElement('option');
+      option.value = row.doc_id;
+      const title = row.display_title === row.display_name ? row.display_name : row.display_title + ' (' + row.display_name + ')';
+      const coverage = row.extraction.status === 'known_partial' ? 'known partial extraction' :
+        row.extraction.status === 'no_known_gaps' ? 'no known extraction gaps' : 'extraction coverage unknown';
+      option.textContent = title + ' · ' + row.declared_chunks + ' chunks · ' + coverage + ' · ' + row.doc_id;
+      picker.appendChild(option);
+    }
+    availableInventoryIds = seen;
+    picker.value = '';
+    picker.disabled = !rows.length;
+    $('#sourceInventoryStatus').textContent = rows.length ?
+      rows.length + ' indexed source records. Choose one and add its exact ID.' :
+      'No committed indexed source records.';
+  } catch {
+    if (generation === inventoryGeneration) clearSourceInventory('Indexed source inventory unavailable.');
+  } finally {
+    if (generation === inventoryGeneration) refresh.disabled = false;
+  }
+}
+function addInventorySource() {
+  const id = $('#sourceInventoryPicker').value;
+  if (!inventoryIdPattern.test(id) || !availableInventoryIds.has(id)) return;
+  const ids = $('#filterDocs').value.split(',').map(value => value.trim()).filter(Boolean);
+  const error = $('#filterError');
+  if (ids.length > 16 || new Set(ids).size !== ids.length || ids.some(value => !inventoryIdPattern.test(value))) {
+    error.textContent = 'Enter at most 16 distinct exact document IDs, not paths.';
+    return;
+  }
+  if (ids.includes(id)) {
+    error.textContent = 'That exact document ID is already selected.';
+    return;
+  }
+  if (ids.length >= 16) {
+    error.textContent = 'At most 16 document IDs may be selected.';
+    return;
+  }
+  $('#filterDocs').value = [...ids, id].join(', ');
+  $('#filterSummary').textContent = 'Optional metadata filter (configured)';
+  error.textContent = '';
+}
+$('#refreshSourceInventory').addEventListener('click', refreshSourceInventory);
+$('#addInventorySource').addEventListener('click', addInventorySource);
+$('#sourceInventoryPicker').addEventListener('change', () => {
+  $('#addInventorySource').disabled = !availableInventoryIds.has($('#sourceInventoryPicker').value);
+});
 
 const filterFields = ['#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel'];
 function readMetadataFilter() {
@@ -809,6 +1035,7 @@ async function previewStaged(id) {
 }
 async function indexStaged() {
   if (uploadBusy || !uploadStatus?.index_allowed || !checkedUploads.size) return;
+  invalidateSourceInventory();
   uploadBusy = true;
   renderUploadQueue();
   try {
@@ -863,6 +1090,7 @@ $('#btnIndex').addEventListener('click', async () => {
   const log = $('#idxLog'); const btn = $('#btnIndex');
   const paths = $('#idxPaths').value.split(',').map(s => s.trim()).filter(Boolean);
   if (!paths.length) { log.className = 'log bad'; log.textContent = 'enter at least one path'; return; }
+  invalidateSourceInventory();
   btn.disabled = true; log.className = 'log'; log.textContent = 'indexing...';
   try {
     const r = await authorizedFetch('/api/index', {method:'POST', headers:{'Content-Type':'application/json'},
@@ -882,6 +1110,7 @@ $('#btnCrawl').addEventListener('click', async () => {
   const log = $('#crawlLog'); const btn = $('#btnCrawl');
   const url = $('#crawlUrl').value.trim();
   if (!url) { log.className = 'log bad'; log.textContent = 'enter a URL'; return; }
+  invalidateSourceInventory();
   btn.disabled = true; log.className = 'log'; log.textContent = 'crawling...';
   try {
     const r = await authorizedFetch('/api/crawl', {method:'POST', headers:{'Content-Type':'application/json'},
