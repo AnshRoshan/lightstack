@@ -1,0 +1,160 @@
+"""Dense vector retrieval and rank-based hybrid fusion."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from dataclasses import replace
+
+import numpy as np
+
+from ..errors import StoreError
+from ..provenance import normalize_locator
+from ..providers.reranker import rerank_or_original
+from ..types import RetrievedItem
+from ..utils import get_logger
+from .lexical_rag import search_chunks
+
+log = get_logger("lightstack.vector_rag")
+
+
+def _dense_items(embeddings, vector_store, query: str, limit: int) -> list[RetrievedItem]:
+    qvec = embeddings.embed([query])[0]
+    return [
+        RetrievedItem(
+            chunk_id=row["id"],
+            doc_id=row["doc_id"],
+            source=row["source"],
+            title=row["title"],
+            text=row["text"],
+            locator=normalize_locator(row.get("locator")),
+            score=float(row["score"]),
+            origin="vector",
+        )
+        for row in vector_store.search(np.asarray(qvec), top_k=limit)
+    ]
+
+
+def semantic_search(
+    embeddings, vector_store, query: str, top_k: int = 10, reranker=None
+) -> list[RetrievedItem]:
+    if top_k <= 0 or not query.strip():
+        return []
+    limit = max(top_k * 2, 20) if reranker is not None else top_k
+    items = _dense_items(embeddings, vector_store, query, limit)
+    return rerank_or_original(reranker, query, items)[:top_k]
+
+
+def _rank_key(item: RetrievedItem) -> tuple[str, ...]:
+    if item.chunk_id:
+        return ("chunk", item.chunk_id)
+    locator = normalize_locator(item.locator)
+    position = json.dumps(locator, sort_keys=True, separators=(",", ":")) if locator else ""
+    return ("fallback", item.doc_id, item.source, item.title, item.text, position)
+
+
+def _merge_locators(
+    rows: list[list[RetrievedItem]],
+) -> dict[tuple[str, ...], dict | None]:
+    """Withhold a claimed position if observations disagree on identity or position."""
+    first: dict[tuple[str, ...], RetrievedItem] = {}
+    locators: dict[tuple[str, ...], dict | None] = {}
+    conflicts: set[tuple[str, ...]] = set()
+    for ranklist in rows:
+        for item in ranklist:
+            key = _rank_key(item)
+            locator = normalize_locator(item.locator)
+            if key not in first:
+                first[key] = item
+                locators[key] = locator
+                # A previously fused hit with no position may already have
+                # withheld a conflict. Later fusion must not resurrect it.
+                if item.origin == "hybrid" and locator is None:
+                    conflicts.add(key)
+                continue
+            previous = first[key]
+            if key in conflicts:
+                continue
+            old = locators[key]
+            if (
+                (item.doc_id, item.source, item.text) != (previous.doc_id, previous.source, previous.text)
+                or (old is not None and locator is not None and old != locator)
+                or (item.origin == "hybrid" and locator is None)
+            ):
+                conflicts.add(key)
+                locators[key] = None
+            elif old is None and locator is not None:
+                locators[key] = locator
+    return locators
+
+
+def rrf(ranklists: list[list[RetrievedItem]], k: int = 60) -> list[RetrievedItem]:
+    """Fuse independent rankings without mutating hits or counting duplicates twice."""
+    if k < 0:
+        raise ValueError("rank constant must be non-negative")
+    scores: dict[tuple[str, ...], float] = {}
+    items: dict[tuple[str, ...], RetrievedItem] = {}
+    for ranklist in ranklists:
+        seen: set[tuple[str, ...]] = set()
+        for item in ranklist:
+            key = _rank_key(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            scores[key] = scores.get(key, 0.0) + 1.0 / (k + len(seen))
+            items.setdefault(key, item)
+    keys = sorted(items, key=scores.__getitem__, reverse=True)
+    locators = _merge_locators(ranklists)
+    return [
+        replace(items[key], score=round(scores[key], 6), origin="hybrid", locator=locators[key])
+        for key in keys
+    ]
+
+
+def hybrid_search(
+    embeddings,
+    vector_store,
+    lexical_store,
+    query: str,
+    top_k: int = 10,
+    reranker=None,
+    *,
+    on_degraded: Callable[[], None] | None = None,
+) -> list[RetrievedItem]:
+    if top_k <= 0 or not query.strip():
+        return []
+    limit = top_k * 3
+    dense_failed = False
+    try:
+        dense = _dense_items(embeddings, vector_store, query, limit)
+    except Exception as exc:
+        log.warning("dense retrieval unavailable (%s)", type(exc).__name__)
+        dense = []
+        dense_failed = True
+    sparse_failed = False
+    try:
+        sparse = search_chunks(lexical_store, query, top_k=limit)
+    except Exception as exc:
+        if dense_failed:
+            raise StoreError("hybrid retrieval unavailable: both retrieval legs failed") from exc
+        log.warning("lexical retrieval unavailable (%s)", type(exc).__name__)
+        sparse = []
+        sparse_failed = True
+    if (dense_failed or sparse_failed) and on_degraded is not None:
+        on_degraded()
+
+    # A single contributing leg already provides its ranking and native evidence score.
+    # Deduplicate it too, without turning a native score into an RRF score.
+    if dense and sparse:
+        ranked = rrf([dense, sparse])
+    else:
+        seen: set[tuple[str, ...]] = set()
+        ranked = []
+        source_hits = dense or sparse
+        locators = _merge_locators([source_hits])
+        for item in source_hits:
+            key = _rank_key(item)
+            if key not in seen:
+                seen.add(key)
+                ranked.append(replace(item, locator=locators[key]))
+    return rerank_or_original(reranker, query, ranked)[:top_k]

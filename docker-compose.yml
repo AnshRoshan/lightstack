@@ -1,0 +1,29 @@
+services:
+  lightstack:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./.lightstack:/app/.lightstack
+      - hf-cache:/root/.cache
+    environment:
+      # pick your stack mode in lightstack.yaml; keys pass through if using cloud/hybrid
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - LIGHTSTACK_AUTH_TOKEN=${LIGHTSTACK_AUTH_TOKEN:?Set a unique local LightStack bearer token before starting Compose}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-}
+  neo4j:
+    image: neo4j:5
+    profile: ["neo4j"]
+    ports:
+      - "127.0.0.1:7474:7474"
+      - "127.0.0.1:7687:7687"
+    environment:
+      # Optional graph profile: provide a nonempty password for this service.
+      - NEO4J_AUTH=neo4j/${NEO4J_PASSWORD:-}
+    volumes:
+      - neo4j-data:/data
+
+volumes:
+  hf-cache:
+  neo4j-data:

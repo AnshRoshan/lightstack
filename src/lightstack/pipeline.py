@@ -1,0 +1,647 @@
+"""Ingestion pipeline: parse → chunk → enrich → embed → index (lexical+vector) → graph."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .cache import mark_corpus_revision
+from .config import AppConfig
+from .errors import LightStackError, ProviderError
+from .graphrag.communities import build_communities
+from .graphrag.extract import extract_chunks
+from .ingestion.chunker import chunk_document
+from .ingestion.crawler import crawl as _crawl
+from .ingestion.enricher import Enricher
+from .ingestion.parsers import MAX_PDF_PAGES, collect_files, parse_file
+from .provenance import normalize_locator
+from .providers.embeddings import EmbeddingProvider
+from .providers.llm import LLMProvider
+from .stores.graph.base import GraphStore
+from .stores.lexical import LexicalStore
+from .stores.vector import VectorStore
+from .types import Document
+from .utils import get_logger, load_jsonl, new_doc_id, now_iso, sha1, tokenizer_profile
+
+log = get_logger("lightstack.pipeline")
+
+_LEXICAL_PAGE_CHARS = 100_000
+_PARTIAL_PDF_WARNING = "PDF pages without native text were not indexed; OCR was not performed."
+
+
+def _native_pdf_coverage(count: object, textless: object, ocr: object) -> dict | None:
+    if ocr is not False or type(count) is not int or not 1 <= count <= MAX_PDF_PAGES:
+        return None
+    if not isinstance(textless, list) or len(textless) > count or any(
+        type(page) is not int or not 1 <= page <= count for page in textless
+    ):
+        return None
+    if len(set(textless)) != len(textless):
+        return None
+    return {
+        "method": "pdf-native",
+        "page_count": count,
+        "textless_pages": sorted(textless),
+        "ocr_performed": False,
+    }
+
+
+def _native_pdf_extraction(doc: Document) -> dict | None:
+    """Publish only bounded, parser-observed native extraction coverage."""
+    meta = doc.metadata
+    if meta.get("format") != "pdf":
+        return None
+    return _native_pdf_coverage(
+        meta.get("page_count"), meta.get("textless_pages"), meta.get("ocr_performed"),
+    )
+
+
+def known_partial_extraction(root: Path) -> tuple[int | None, int | None]:
+    """Count known gaps in stored source records, not completeness of all sources."""
+    try:
+        rows = load_jsonl(Path(root) / "manifest.jsonl")
+        counts: dict[str, int] = {}
+        for row in rows:
+            if "extraction" not in row:
+                continue  # legacy extraction coverage is unknown
+            extraction = row["extraction"]
+            if (
+                not isinstance(extraction, dict) or extraction.get("method") != "pdf-native"
+                or set(extraction) != {"method", "page_count", "textless_pages", "ocr_performed"}
+            ):
+                return None, None
+            normalized = _native_pdf_coverage(
+                extraction.get("page_count"), extraction.get("textless_pages"),
+                extraction.get("ocr_performed"),
+            )
+            doc_id = row["doc_id"]
+            if normalized is None or not isinstance(doc_id, str) or not doc_id:
+                return None, None
+            if normalized["textless_pages"]:
+                counts[doc_id] = max(counts.get(doc_id, 0), len(normalized["textless_pages"]))
+        return len(counts), sum(counts.values())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None, None
+
+
+def _document_content_hash(doc: Document) -> str:
+    """A changed segment boundary or location is changed indexed evidence."""
+    if not doc.segments:
+        # Keep legacy whole-document unchanged scans compatible.
+        return sha1(doc.text)
+    # Hash each body separately rather than duplicating large extracted
+    # text in the canonical identity serialization.
+    return sha1(json.dumps(
+        ["segment-provenance/v2", sha1(doc.text), [
+            [sha1(segment.text), normalize_locator(segment.locator)] for segment in doc.segments
+        ], _native_pdf_extraction(doc)],
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ))
+
+
+def _locator_meta(value: object) -> str:
+    locator = normalize_locator(value)
+    return json.dumps({"locator": locator}, ensure_ascii=False, sort_keys=True) if locator is not None else "{}"
+
+
+def _lexical_pages(doc: Document) -> list[dict[str, str]]:
+    """Index bounded actual source segments, not guessed page numbers."""
+    pages = []
+    common = {"kind": "page", "doc_id": doc.id, "title": doc.title, "source": doc.source}
+    for ordinal, segment in enumerate(doc.segments):
+        locator = normalize_locator(segment.locator)
+        if locator is None or not segment.text.strip():
+            continue
+        identity = json.dumps([doc.id, ordinal, locator], sort_keys=True, separators=(",", ":"))
+        pages.append({
+            **common,
+            "id": "p" + sha1(identity),
+            "body": segment.text[:_LEXICAL_PAGE_CHARS],
+            "meta": _locator_meta(locator),
+        })
+    if pages:
+        return pages
+    body = doc.text or "\n\n".join(segment.text for segment in doc.segments)
+    return [{**common, "id": doc.id, "body": body[:_LEXICAL_PAGE_CHARS], "meta": "{}"}]
+
+
+def embedding_profile(cfg: AppConfig, embeddings: EmbeddingProvider) -> str:
+    """Bind an index to its declared embedding space without loading the model."""
+    endpoint = getattr(embeddings, "base_url", cfg.embedding.base_url)
+    if embeddings.name == "sentence-transformers":
+        endpoint = None  # this provider does not use the API endpoint
+    # The OpenAI client can resolve a default endpoint through environment
+    # configuration. Include that effective URL, but only persist its digest.
+    if embeddings.name == "openai-compatible":
+        endpoint = getattr(getattr(embeddings, "client", None), "base_url", endpoint)
+    identity = {
+        "version": 1,
+        "provider": embeddings.name,
+        "model": getattr(embeddings, "model_name", cfg.embedding.model),
+        "endpoint": str(endpoint).rstrip("/") if endpoint else None,
+    }
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _assert_embedding_profile(rows, expected: str) -> None:
+    for row in rows:
+        if not isinstance(row, dict):
+            raise LightStackError("Cannot verify the embedding profile: invalid index manifest.")
+        # Completed empty source records hold no vector evidence. Pending
+        # records are conservative because a previous write may have started.
+        if not row.get("pending") and row.get("chunks") == 0:
+            continue
+        known = row.get("embedding_profile")
+        if known is not None and known != expected:
+            raise LightStackError(
+                "The embedding profile differs from this corpus. "
+                "Use a new index root or explicitly reset and re-index all sources."
+            )
+
+
+def assert_embedding_profile(root: Path, cfg: AppConfig, embeddings: EmbeddingProvider) -> None:
+    """Refuse known mixed/mismatched embedding spaces; legacy rows remain unverified."""
+    try:
+        rows = load_jsonl(Path(root) / "manifest.jsonl")
+    except (OSError, ValueError) as e:
+        raise LightStackError("Cannot verify the embedding profile: unreadable index manifest.") from e
+    _assert_embedding_profile(rows, embedding_profile(cfg, embeddings))
+
+
+def graph_snapshot_stale(root: Path) -> bool:
+    """Withhold graph evidence while publication is pending or a rebuild is required."""
+    root = Path(root)
+    try:
+        return (root / "graph-invalidated").exists() or any(
+            row.get("graph_stale") or row.get("graph_pending")
+            for row in load_jsonl(root / "manifest.jsonl")
+        )
+    except (OSError, UnicodeError, ValueError, AttributeError):
+        return True
+
+
+@dataclass
+class IngestStats:
+    files_seen: int = 0
+    indexed: int = 0
+    skipped: int = 0
+    failed: int = 0
+    chunks: int = 0
+    entities: int = 0
+    relations: int = 0
+    communities: int = 0
+    graph_stale: bool = False
+    errors: list[str] = field(default_factory=list)
+    partial_sources: int = 0
+    textless_pdf_pages: int = 0
+    warnings: list[str] = field(default_factory=list)
+
+    def summary(self) -> str:
+        parts = [
+            f"files={self.files_seen}",
+            f"indexed={self.indexed}",
+            f"skipped={self.skipped}",
+            f"chunks={self.chunks}",
+        ]
+        if self.entities:
+            parts.append(f"entities={self.entities}")
+        if self.relations:
+            parts.append(f"relations={self.relations}")
+        if self.communities:
+            parts.append(f"communities={self.communities}")
+        if self.failed:
+            parts.append(f"FAILED={self.failed}")
+        if self.graph_stale:
+            parts.append("GRAPH_STALE")
+        if self.partial_sources:
+            parts.append(f"partial_sources={self.partial_sources} textless_pdf_pages={self.textless_pdf_pages}")
+            parts.extend(self.warnings)
+        return " ".join(parts)
+
+
+class IngestionPipeline:
+    def __init__(
+        self,
+        cfg: AppConfig,
+        embeddings: EmbeddingProvider,
+        llm: LLMProvider | None,
+        lexical: LexicalStore,
+        vector: VectorStore,
+        graph: GraphStore | None,
+        *,
+        llm_factory: Callable[[], LLMProvider] | None = None,
+        graph_factory: Callable[[], GraphStore | None] | None = None,
+    ):
+        self.cfg = cfg
+        self.embeddings = embeddings
+        self.llm = llm
+        self.lexical = lexical
+        self.vector = vector
+        self.graph = graph
+        self._llm_factory = llm_factory
+        self._graph_factory = graph_factory
+        self.manifest_path = cfg.resolved_root() / "manifest.jsonl"
+
+    def _require_llm(self) -> LLMProvider:
+        if self.llm is None:
+            if self._llm_factory is None:
+                raise ProviderError("An LLM is required for graph extraction or enrichment.")
+            self.llm = self._llm_factory()
+        return self.llm
+
+    def _get_graph(self) -> GraphStore | None:
+        if self.graph is None and self._graph_factory is not None:
+            self.graph = self._graph_factory()
+        return self.graph
+
+    def _legacy_graph_may_exist(self) -> bool:
+        # Never initialize a backend merely to inspect a legacy source during
+        # plain indexing. Old rows cannot prove per-document graph ownership.
+        return (
+            self.graph is not None
+            or (self.cfg.resolved_root() / "graph.db").exists()
+            or self.cfg.graph.backend == "neo4j"
+        )
+
+    # -- manifest ------------------------------------------------------------
+    def _load_manifest(self) -> dict[str, dict]:
+        return {row["path"]: row for row in load_jsonl(self.manifest_path)}
+
+    def _save_manifest(self, manifest: dict[str, dict]) -> None:
+        """Atomically publish the journal without truncating the previous manifest."""
+        directory = self.manifest_path.parent
+        directory.mkdir(parents=True, exist_ok=True)
+        temporary: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=directory, prefix=".manifest-", delete=False
+            ) as stream:
+                temporary = Path(stream.name)
+                for row in manifest.values():
+                    stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.manifest_path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def _index_profile(self, enrich: bool, with_graph: bool) -> str:
+        """Scope unchanged-file skips to options that affect indexed evidence."""
+        config = {
+            "version": 3,
+            "chunking": self.cfg.chunking.model_dump(),
+            "tokenizer": tokenizer_profile(),
+            "embedding": embedding_profile(self.cfg, self.embeddings),
+            "enrich": enrich,
+            "graph": with_graph,
+        }
+        if enrich or with_graph:
+            llm = self._require_llm()
+            config["llm"] = {
+                "provider": llm.name,
+                "model": getattr(llm, "model", self.cfg.llm.model),
+                "endpoint": self.cfg.llm.base_url,
+            }
+        if with_graph:
+            config["graph_options"] = {
+                "backend": self.cfg.graph.backend,
+                "communities": self.cfg.graph.community_summaries,
+            }
+        return sha1(json.dumps(config, sort_keys=True))
+
+    def _graph_projection(self) -> str:
+        return sha1(
+            json.dumps(
+                {"chunking": self.cfg.chunking.model_dump(), "tokenizer": tokenizer_profile()},
+                sort_keys=True,
+            )
+        )
+
+    def _graph_profile(self) -> str:
+        llm = self._require_llm()
+        return sha1(
+            json.dumps(
+                {
+                    "version": 3,
+                    "chunking": self.cfg.chunking.model_dump(),
+                    "tokenizer": tokenizer_profile(),
+                    "backend": self.cfg.graph.backend,
+                    "provider": llm.name,
+                    "model": getattr(llm, "model", self.cfg.llm.model),
+                    "endpoint": self.cfg.llm.base_url,
+                },
+                sort_keys=True,
+            )
+        )
+
+    # -- indexing ------------------------------------------------------------
+    def index_documents(
+        self,
+        docs: list[Document],
+        enrich: bool = False,
+        with_graph: bool | None = None,
+        force: bool = False,
+        *,
+        parse_failures: list[tuple[Path, str]] | None = None,
+    ) -> IngestStats:
+        parse_failures = parse_failures or []
+        stats = IngestStats(
+            files_seen=len(docs) + len(parse_failures),
+            failed=len(parse_failures),
+            errors=[message for _, message in parse_failures],
+        )
+        with_graph = self.cfg.graph.enabled if with_graph is None else with_graph
+        manifest = self._load_manifest()
+        vector_profile = embedding_profile(self.cfg, self.embeddings)
+        _assert_embedding_profile(manifest.values(), vector_profile)
+        graph_stale = (self.cfg.resolved_root() / "graph-invalidated").exists() or any(
+            row.get("graph_stale") for row in manifest.values()
+        )
+        use_graph = with_graph and not graph_stale and self._get_graph() is not None
+        profile = self._index_profile(enrich, use_graph)
+        graph_projection = self._graph_projection()
+        graph_profile = self._graph_profile() if use_graph else None
+        legacy_evidence: bool | None = None
+        paths_by_id: dict[str, set[str]] = {}
+        for path, row in manifest.items():
+            paths_by_id.setdefault(row["doc_id"], set()).add(path)
+
+        # A stable id can have appeared in an older manifest under a relative alias.
+        # Plan only the final occurrence, as both indexes use the id for replacement.
+        by_source = {doc.source: doc for doc in docs}
+        by_id = {doc.id: doc for doc in by_source.values()}
+        stats.skipped = len(docs) - len(by_id)
+        pending: list[tuple[Document, dict, set[str]]] = []
+        for doc in by_id.values():
+            extraction = _native_pdf_extraction(doc)
+            if extraction and extraction["textless_pages"]:
+                stats.partial_sources += 1
+                stats.textless_pdf_pages += len(extraction["textless_pages"])
+                if not stats.warnings:
+                    stats.warnings.append(_PARTIAL_PDF_WARNING)
+            content_hash = _document_content_hash(doc)
+            aliases = paths_by_id.get(doc.id, set()) - {doc.source}
+            prior = manifest.get(doc.source)
+            prior_rows = [manifest[path] for path in sorted(aliases)]
+            if prior:
+                prior_rows.append(prior)
+            if (
+                not force
+                and not aliases
+                and prior
+                and not prior.get("pending")
+                and prior.get("hash") == content_hash
+                and (prior.get("profile") == profile or "profile" not in prior)
+                and prior.get("title", doc.title) == doc.title
+                and prior.get("doc_id") == doc.id
+            ):
+                stats.skipped += 1
+                continue
+            if (
+                not doc.text.strip() and not any(segment.text.strip() for segment in doc.segments)
+                and not prior and not aliases
+            ):
+                stats.skipped += 1
+                continue
+            # Keep the previous id until replacement is complete so a retry can
+            # retire both identities even if the original pointer was overwritten.
+            retired = {
+                previous_id
+                for previous in prior_rows
+                for previous_id in [previous["doc_id"], *previous.get("retired_ids", ())]
+            }
+            retired.discard(doc.id)
+            row = {
+                "path": doc.source,
+                "doc_id": doc.id,
+                "hash": content_hash,
+                "profile": profile,
+                "embedding_profile": vector_profile,
+                "title": doc.title,
+                "chunks": 0,
+                "ts": now_iso(),
+                "pending": True,
+            }
+            if extraction is not None:
+                row["extraction"] = extraction
+            if retired:
+                row["retired_ids"] = sorted(retired)
+            row["graph_indexed"] = False
+            if use_graph:
+                row["graph_pending"] = True
+                row["graph_profile"] = graph_profile
+                row["graph_projection"] = graph_projection
+            for previous in prior_rows:
+                same_document = (
+                    previous["doc_id"] == doc.id
+                    and previous.get("hash") == content_hash
+                    and previous.get("title", doc.title) == doc.title
+                    and previous.get("graph_projection", graph_projection) == graph_projection
+                    and (
+                        not use_graph or previous.get("graph_profile", graph_profile) == graph_profile
+                    )
+                )
+                tracked_graph = previous.get("graph_indexed") or previous.get("graph_pending")
+                if not graph_stale and "graph_indexed" not in previous:
+                    if legacy_evidence is None:
+                        if use_graph and self.graph is not None:
+                            legacy_evidence = any(self.graph.stats().values())
+                        else:
+                            legacy_evidence = self._legacy_graph_may_exist()
+                    tracked_graph = legacy_evidence
+                    if tracked_graph:
+                        # Legacy rows cannot prove that a newly chunked projection
+                        # reuses the old graph evidence, even without a text edit.
+                        same_document = False
+                if previous.get("graph_stale") or (tracked_graph and not same_document):
+                    row["graph_stale"] = graph_stale = True
+                elif same_document and tracked_graph:
+                    row["graph_indexed"] = bool(previous.get("graph_indexed"))
+                    row["graph_profile"] = previous.get("graph_profile", graph_profile)
+                    row["graph_projection"] = graph_projection
+                    if previous.get("graph_pending"):
+                        row["graph_pending"] = True
+            pending.append((doc, row, aliases))
+            manifest[doc.source] = row
+
+        for path, _ in parse_failures:
+            source = str(path)
+            doc_id = new_doc_id(source)
+            matching_paths = paths_by_id.get(doc_id, set()) | {source}
+            for alias in matching_paths:
+                row = manifest.setdefault(alias, {"path": alias, "doc_id": doc_id})
+                row["pending"] = True
+                if row.get("graph_indexed") or (
+                    row.get("hash")
+                    and "graph_indexed" not in row
+                    and self._legacy_graph_may_exist()
+                ):
+                    row["graph_pending"] = True
+
+        stats.graph_stale = bool(graph_stale)
+        if not pending and not parse_failures:
+            stats.graph_stale = stats.graph_stale or any(
+                bool(row.get("graph_pending")) for row in manifest.values()
+            )
+            return stats
+        if graph_stale:
+            # Do not spend provider calls extending a graph that must be rebuilt.
+            for _, row, _ in pending:
+                if row.pop("graph_pending", False):
+                    row["graph_stale"] = True
+            use_graph = False
+
+        # Persist all intentions before modifying either index. An unrelated
+        # successful ingest must not certify a prior interrupted replacement.
+        mark_corpus_revision(self.cfg.resolved_root(), ready=False)
+        self._save_manifest(manifest)
+        pending_communities: list[dict] = []
+        try:
+            enricher = Enricher(self._require_llm(), self.cfg.index) if enrich else None
+            for doc, row, aliases in pending:
+                try:
+                    chunks = chunk_document(doc, self.cfg.chunking)
+                    allowed_locations = {
+                        _locator_meta(segment.locator) for segment in doc.segments
+                        if segment.text.strip()
+                    }
+                    if enricher is not None and chunks:
+                        chunks = enricher.enrich(doc, chunks)
+                    metadata = {}
+                    for c in chunks:
+                        candidate = _locator_meta(c.metadata.get("locator"))
+                        metadata[c.id] = candidate if candidate in allowed_locations else "{}"
+                    vectors = self.embeddings.embed([c.embed_text for c in chunks]) if chunks else None
+                    if vectors is not None:
+                        vectors = self.vector.validate_batch(len(chunks), vectors)
+                    extractions = None
+                    if use_graph and self.graph is not None and chunks:
+                        llm = self._require_llm()
+                        extractions = extract_chunks(
+                            llm,
+                            chunks,
+                            cache=self.graph,
+                            workers=self.cfg.graph.workers,
+                            model_name=f"{llm.name}:{getattr(llm, 'model', '?')}",
+                            require_complete=True,
+                        )
+                        if len(extractions) != len(chunks):
+                            raise ValueError("graph extraction count does not match chunk count")
+                    for previous in [doc.id, *row.get("retired_ids", ())]:
+                        self.vector.delete_doc(previous)
+                        self.lexical.delete_doc(previous)
+                    if vectors is not None:
+                        self.vector.add(
+                            [
+                                {
+                                    "id": c.id,
+                                    "doc_id": c.doc_id,
+                                    "ordinal": c.ordinal,
+                                    "title": c.metadata.get("title", ""),
+                                    "source": c.metadata.get("source", ""),
+                                    "text": c.text,
+                                    "context": c.context,
+                                    "meta": metadata[c.id],
+                                }
+                                for c in chunks
+                            ],
+                            vectors,
+                        )
+                        self.lexical.add(
+                            _lexical_pages(doc) + [
+                                {
+                                    "id": c.id,
+                                    "kind": "chunk",
+                                    "doc_id": c.doc_id,
+                                    "title": c.metadata.get("title", ""),
+                                    "body": c.text,
+                                    "source": c.metadata.get("source", ""),
+                                    "meta": metadata[c.id],
+                                }
+                                for c in chunks
+                            ]
+                        )
+
+                    if self.graph is not None and extractions is not None:
+                        for chunk, ext in zip(chunks, extractions, strict=True):
+                            if ext.entities or ext.relationships:
+                                self.graph.upsert_extraction(ext, chunk.id, doc.id)
+                                row["graph_indexed"] = True
+                                stats.entities += len(ext.entities)
+                                stats.relations += len(ext.relationships)
+                    row["chunks"] = len(chunks)
+                    if use_graph and chunks and self.cfg.graph.community_summaries:
+                        pending_communities.append(row)
+                    else:
+                        row.pop("pending")
+                        if use_graph:
+                            row.pop("graph_pending", None)
+                    row.pop("retired_ids", None)
+                    for alias in aliases:
+                        if manifest.get(alias, {}).get("doc_id") == doc.id:
+                            manifest.pop(alias, None)
+                    stats.indexed += 1
+                    stats.chunks += len(chunks)
+                except ProviderError:
+                    raise
+                except Exception as e:
+                    log.exception("failed indexing %s", doc.source)
+                    stats.failed += 1
+                    stats.errors.append(f"{doc.source}: {e}")
+
+            if pending_communities and self.graph is not None:
+                try:
+                    communities = build_communities(self.graph, self._require_llm())
+                    stats.communities = len(communities)
+                    for row in pending_communities:
+                        row.pop("pending")
+                        row.pop("graph_pending", None)
+                except Exception as e:
+                    log.warning("community build failed: %s", e)
+        finally:
+            self._save_manifest(manifest)
+
+        stats.graph_stale = stats.graph_stale or any(
+            bool(row.get("graph_stale") or row.get("graph_pending")) for row in manifest.values()
+        )
+        if not stats.failed and not any(row.get("pending") for row in manifest.values()):
+            mark_corpus_revision(self.cfg.resolved_root(), ready=True)
+        return stats
+
+    def ingest_paths(
+        self,
+        paths: list[str | Path],
+        recursive: bool = False,
+        enrich: bool = False,
+        with_graph: bool | None = None,
+        force: bool = False,
+    ) -> IngestStats:
+        files = collect_files(paths, recursive=recursive)
+        docs: list[Document] = []
+        failures = []
+        for path in files:
+            try:
+                docs.append(parse_file(path))
+            except Exception as e:
+                log.warning("parse failed %s: %s", path, e)
+                failures.append((path, f"{path}: {e}"))
+        return self.index_documents(
+            docs, enrich=enrich, with_graph=with_graph, force=force, parse_failures=failures
+        )
+
+    def ingest_url(
+        self,
+        url: str,
+        depth: int = 1,
+        max_pages: int = 10,
+        enrich: bool = False,
+        with_graph: bool | None = None,
+    ) -> IngestStats:
+        docs = _crawl(url, depth=depth, max_pages=max_pages)
+        return self.index_documents(docs, enrich=enrich, with_graph=with_graph)

@@ -1,0 +1,283 @@
+"""FastAPI endpoints and the bundled chat console."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+from dataclasses import asdict
+from pathlib import Path
+from secrets import compare_digest
+from typing import Annotated, Any
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, StringConstraints
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from ..config import ServerConfig
+from ..service import ALL_MODES, LightStack, ServiceBusy
+from ..utils import get_logger
+
+log = get_logger("lightstack.web")
+
+_QUERY_ERROR = "Query failed. Check the local server logs."
+_BUSY_ERROR = "The index is busy. Retry after the current operation finishes."
+_PUBLIC_API = frozenset({"/api/docs", "/api/modes"})
+
+
+class QueryRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=16_384)
+    mode: str = Field(default="auto", max_length=32)
+    top_k: int | None = Field(default=None, ge=1, le=100)
+    use_cache: bool = True
+    session_id: str | None = Field(default=None, max_length=128)
+
+
+IndexPath = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
+
+
+class IndexRequest(BaseModel):
+    paths: list[IndexPath] = Field(min_length=1, max_length=64)
+    recursive: bool = True
+    enrich: bool = False
+    graph: bool = True
+    force: bool = False
+
+
+class CrawlRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=4096)
+    depth: int = Field(default=1, ge=0, le=3)
+    max_pages: int = Field(default=10, ge=1, le=100)
+
+
+def _loopback_ip(host: str) -> bool:
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped.is_loopback
+    return address.is_loopback
+
+
+def _loopback_authority(authority: str) -> bool:
+    if not authority or any(char.isspace() for char in authority):
+        return False
+    try:
+        parsed = urlsplit("//" + authority)
+        return (
+            parsed.netloc == authority
+            and parsed.port != 0
+            and parsed.username is None
+            and parsed.password is None
+            and parsed.hostname is not None
+            and (parsed.hostname == "localhost" or _loopback_ip(parsed.hostname))
+        )
+    except ValueError:
+        return False
+
+
+def _error(status: int, detail: str) -> JSONResponse:
+    headers = {"Cache-Control": "no-store"}
+    if status == 401:
+        headers["WWW-Authenticate"] = "Bearer"
+    return JSONResponse({"detail": detail}, status_code=status, headers=headers)
+
+
+class _OperationalAPI:
+    """Enforce network and input boundaries before parsing a request."""
+
+    def __init__(self, app: ASGIApp, server: ServerConfig):
+        self.app = app
+        self.token = f"Bearer {server.auth_token}".encode() if server.auth_token else None
+        self.origins = frozenset(server.cors_origins)
+        self.max_request_bytes = server.max_request_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        path = scope.get("path", "")
+        if scope["type"] != "http" or not path.startswith("/api/") or path in _PUBLIC_API:
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        hosts = headers.getlist("host")
+        host = hosts[0] if len(hosts) == 1 else ""
+        client = scope.get("client")
+        authorization = headers.getlist("authorization")
+        if self.token is not None:
+            if len(authorization) != 1 or not compare_digest(authorization[0].encode(), self.token):
+                await _error(401, "invalid or missing bearer token")(scope, receive, send)
+                return
+        elif not client or not _loopback_ip(client[0]) or not _loopback_authority(host):
+            await _error(403, "an access token is required outside loopback")(scope, receive, send)
+            return
+
+        origins = headers.getlist("origin")
+        allowed = self.origins | {f"{scope.get('scheme', 'http')}://{host}"}
+        if origins and (len(origins) != 1 or origins[0] not in allowed):
+            await _error(403, "origin is not allowed")(scope, receive, send)
+            return
+
+        if scope["method"] == "POST":
+            media_type = headers.get("content-type", "").partition(";")[0].strip().lower()
+            if media_type != "application/json":
+                await _error(415, "request must be application/json")(scope, receive, send)
+                return
+            lengths = headers.getlist("content-length")
+            if lengths and (
+                len(lengths) != 1 or len(lengths[0]) > 12
+                or not lengths[0].isascii() or not lengths[0].isdigit()
+            ):
+                await _error(400, "invalid content length")(scope, receive, send)
+                return
+            declared = int(lengths[0]) if lengths else None
+            if declared is not None and declared > self.max_request_bytes:
+                await _error(413, "request body is too large")(scope, receive, send)
+                return
+            body = bytearray()
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    return
+                data = message.get("body", b"")
+                if len(body) + len(data) > self.max_request_bytes:
+                    await _error(413, "request body is too large")(scope, receive, send)
+                    return
+                body.extend(data)
+                if not message.get("more_body", False):
+                    break
+            if declared is not None and len(body) != declared:
+                await _error(400, "invalid content length")(scope, receive, send)
+                return
+            upstream_receive = receive
+            delivered = False
+
+            async def bounded_receive() -> Message:
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return {"type": "http.request", "body": bytes(body), "more_body": False}
+                return await upstream_receive()
+
+            receive = bounded_receive
+
+        async def no_store_send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+            await send(message)
+
+        await self.app(scope, receive, no_store_send)
+
+
+def create_app(service: LightStack | None = None) -> FastAPI:
+    svc = service or LightStack()
+    from .. import __version__
+
+    app = FastAPI(title="LightStack", version=__version__, docs_url="/api/docs")
+    server = ServerConfig.model_validate(svc.cfg.server.model_dump())
+    app.add_middleware(_OperationalAPI, server=server)
+    if server.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=server.cors_origins,
+            allow_methods=["GET", "POST"],
+            allow_headers=["Authorization", "Content-Type"],
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+        return _error(422, "request validation failed")
+
+    @app.get("/api/modes")
+    def modes() -> list[dict[str, Any]]:
+        from ..service import MODE_CATALOG
+
+        return MODE_CATALOG
+
+    @app.get("/api/status")
+    def status() -> dict[str, Any]:
+        try:
+            return svc.status()
+        except ServiceBusy as e:
+            raise HTTPException(409, _BUSY_ERROR) from e
+        except Exception as e:
+            log.exception("status failed")
+            raise HTTPException(500, "Status unavailable. Check the local server logs.") from e
+
+    @app.post("/api/index")
+    def index(req: IndexRequest) -> dict[str, Any]:
+        try:
+            stats = svc.ingest(
+                req.paths,
+                recursive=req.recursive,
+                enrich=req.enrich,
+                with_graph=req.graph,
+                force=req.force,
+            )
+            result = asdict(stats)
+            if "errors" in result:
+                result["errors"] = ["Some sources failed. Check the local server logs."] if stats.failed else []
+            return {"ok": stats.failed == 0, **result}
+        except ServiceBusy as e:
+            raise HTTPException(409, _BUSY_ERROR) from e
+        except Exception as e:
+            log.exception("index failed")
+            raise HTTPException(500, "Indexing failed. Check the local server logs.") from e
+
+    @app.post("/api/crawl")
+    def crawl(req: CrawlRequest) -> dict[str, Any]:
+        try:
+            stats = svc.ingest_url(req.url, depth=req.depth, max_pages=req.max_pages)
+            result = asdict(stats)
+            if "errors" in result:
+                result["errors"] = ["Some sources failed. Check the local server logs."] if stats.failed else []
+            return {"ok": stats.failed == 0, **result}
+        except ServiceBusy as e:
+            raise HTTPException(409, _BUSY_ERROR) from e
+        except Exception as e:
+            log.exception("crawl failed")
+            raise HTTPException(500, "Crawl failed. Check the local server logs.") from e
+
+    @app.post("/api/query")
+    def query(req: QueryRequest) -> StreamingResponse:
+        if req.mode.lower() not in ALL_MODES or not req.question.strip():
+            raise HTTPException(422, "valid mode and nonempty question required")
+
+        def sse():
+            events = svc.stream_query(
+                req.question, mode=req.mode, top_k=req.top_k,
+                use_cache=req.use_cache, session_id=req.session_id,
+            )
+            try:
+                for event in events:
+                    if event.get("type") == "error":
+                        event = {"type": "error", "message": _QUERY_ERROR}
+                    elif event.get("type") == "done" and event.get("error"):
+                        event = {
+                            "type": "done", "answer": "", "citations": [], "steps": [],
+                            "error": _QUERY_ERROR,
+                        }
+                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            except ServiceBusy:
+                yield f"data: {json.dumps({'type': 'error', 'message': _BUSY_ERROR})}\n\n"
+            except Exception:
+                log.exception("query crashed")
+                yield f"data: {json.dumps({'type': 'error', 'message': _QUERY_ERROR})}\n\n"
+            finally:
+                events.close()
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            sse(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    static_dir = Path(__file__).parent / "static"
+    app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="ui")
+    return app

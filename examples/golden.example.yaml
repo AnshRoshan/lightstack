@@ -1,0 +1,20 @@
+# Synthetic examples for `lightstack eval` (replace with your own reviewed labels).
+# For an executable starting point, index examples/sample_docs/overview.md first.
+# expected_docs: any listed nonempty substring may match source or title (case-insensitive).
+# expected_keywords: all listed phrases must appear across retrieved text (case-insensitive).
+# Optional expected_locator requires expected_docs and checks exact coordinates on
+# the same retrieved item, e.g. {kind: page, page: 3} for a reviewed PDF label.
+# Sheet/CSV ranges use one-based inclusive start_row, end_row, start_col, end_col;
+# sheet locators additionally require the exact sheet name. CSV records include
+# the header. Missing/null locator labels are unscored, not successful matches.
+# Missing or empty label lists are unscored, not passes; metric denominators are reported.
+# judge: true calls the configured LLM. It judges returned citation snippets, not
+# the full generation context. It is a limited, uncalibrated proxy, not proof.
+cases:
+  - question: "What is LightStack?"
+    expected_docs: ["overview.md"]
+    expected_keywords: ["retrieval"]
+    judge: false
+  - question: "Which retrieval paths are supported?"
+    expected_docs: ["overview.md"]
+    judge: false
