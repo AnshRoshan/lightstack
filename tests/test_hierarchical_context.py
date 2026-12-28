@@ -255,6 +255,8 @@ def test_direct_expansion_bypassed_when_scope_or_baseline_disallows_it(app_confi
         service.cfg.llm.context_window_tokens = None
     elif case == "dirty":
         mark_corpus_revision(service.root, ready=False)
+        embedding_spy = Mock(side_effect=AssertionError("dirty corpus must not invoke embeddings"))
+        monkeypatch.setattr(service.embeddings, "embed", embedding_spy)
     elif case == "filtered":
         options["metadata_filter"] = MetadataFilter(doc_ids=["doc"])
     elif case == "exact":
@@ -270,6 +272,10 @@ def test_direct_expansion_bypassed_when_scope_or_baseline_disallows_it(app_confi
     events = list(service.stream_query(question, mode=mode, top_k=1, use_cache=False, **options))
     assert not spy.mock_calls
     assert not any(e.get("hierarchy_profile") for e in events)
+    if case == "dirty":
+        assert events[-1]["type"] == "done" and events[-1]["error_code"] == "corpus_recovery_required"
+        assert not events[-1]["citations"] and not service.llm.calls and not embedding_spy.mock_calls
+        return
     assert events[-1]["error"] is None and len(events[-1]["citations"]) == 1
 
 

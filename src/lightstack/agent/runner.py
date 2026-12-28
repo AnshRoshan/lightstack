@@ -14,6 +14,7 @@ from ..provenance import normalize_locator
 from ..types import Answer, Citation, LLMResult, RetrievedItem, ToolCall
 from ..utils import get_logger, truncate
 from .prompts import build_system_prompt
+from .requirement_ledger import project_retrieval_payload
 from .tools import RETRIEVAL_TOOLS, ToolContext, make_executor, tools_for_mode, validate_tool_args
 from .verifier import ground_answer
 
@@ -100,10 +101,25 @@ def _observe(ctx: ToolContext, execute, call: ToolCall) -> tuple[str, str]:
                     projected.append(entry)
                 rows = projected
                 allowed = {entry["ref"] for entry in projected}
-                payload = rows if isinstance(parsed, list) else {**parsed, "results": rows}
-                observation = json.dumps(payload, ensure_ascii=False)
-                status = "empty" if not rows else status
-            if ctx.grader is not None and call.name in RETRIEVAL_TOOLS and isinstance(rows, list):
+                try:
+                    parsed = project_retrieval_payload(parsed, rows)
+                    observation = json.dumps(parsed, ensure_ascii=False)
+                    status = "empty" if not rows else status
+                    if (
+                        call.name == "decomposed_search" and not rows and isinstance(parsed, dict)
+                        and "requirement_ledger" in parsed
+                        and all(row["status"] == "failed" for row in parsed["requirement_ledger"]["requirements"])
+                    ):
+                        status = "failed"
+                except ValueError:
+                    # An invalid ledger must never survive as stale evidence.
+                    ctx.mark_degraded()
+                    observation = '{"error":"invalid requirement evidence observation"}'
+                    status, allowed, rows = "failed", set(), None
+            if (
+                ctx.grader is not None and status != "failed"
+                and call.name in RETRIEVAL_TOOLS and isinstance(rows, list)
+            ):
                 try:
                     items = [
                         RetrievedItem(
@@ -121,14 +137,15 @@ def _observe(ctx: ToolContext, execute, call: ToolCall) -> tuple[str, str]:
                         refined = ctx.grader.refine(query, items)
                         by_ref = {item.chunk_id: item for item in refined}
                         if by_ref and set(by_ref).issubset({item.chunk_id for item in items}):
-                            allowed = set(by_ref)
-                            verified_snippets = {ref: item.text for ref, item in by_ref.items()}
-                            rows = [
+                            refined_rows = [
                                 {**row, "text": by_ref[row["ref"]].text}
                                 for row in rows if isinstance(row, dict) and row.get("ref") in by_ref
                             ]
-                            payload = rows if isinstance(parsed, list) else {**parsed, "results": rows}
-                            observation = json.dumps(payload, ensure_ascii=False)
+                            payload = project_retrieval_payload(parsed, refined_rows)
+                            encoded = json.dumps(payload, ensure_ascii=False)
+                            allowed = set(by_ref)
+                            verified_snippets = {ref: item.text for ref, item in by_ref.items()}
+                            rows, parsed, observation = refined_rows, payload, encoded
                     if verdict.get("hint"):
                         observation += "\n\n" + str(verdict["hint"])[:500]
                 except Exception:
@@ -171,17 +188,35 @@ def _fit_observation(
     rows = parsed if isinstance(parsed, list) else parsed.get("results") if isinstance(parsed, dict) else None
     if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
         def payload(selected: list[dict]) -> str:
-            return json.dumps(selected if isinstance(parsed, list) else {**parsed, "results": selected},
-                              ensure_ascii=False)
+            return json.dumps(project_retrieval_payload(parsed, selected), ensure_ascii=False)
 
-        if budget.fits(render(payload([])), tools):
-            kept = budget.select_segments(rows, lambda selected: render(payload(selected)), tools)
-            if kept:
-                refs = {row["ref"] for row in kept if isinstance(row.get("ref"), str)}
-                return payload(kept), refs
+        try:
+            if budget.fits(render(payload([])), tools):
+                kept = budget.select_segments(rows, lambda selected: render(payload(selected)), tools)
+                if kept:
+                    refs = {row["ref"] for row in kept if isinstance(row.get("ref"), str)}
+                    return payload(kept), refs
+        except ValueError:
+            # Malformed ledger metadata is never retained through budgeting.
+            log.debug("invalid requirement observation withheld by prompt budget")
     render(_WITHHELD)
     budget.require(messages, tools)
     return _WITHHELD, set()
+
+
+def _requirement_receipt(observation: str) -> dict[str, Any]:
+    """Expose only validated counts, never exact probes/refs, in progress events."""
+    try:
+        parsed, _end = json.JSONDecoder().raw_decode(observation)
+        if not isinstance(parsed, dict) or "requirement_ledger" not in parsed:
+            return {}
+        rows = parsed.get("results")
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            return {}
+        projected = project_retrieval_payload(parsed, rows)
+        return {"requirement_coverage": projected["requirement_ledger"]["coverage"]}
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return {}
 
 
 class AgentRunner:
@@ -345,9 +380,14 @@ class AgentRunner:
                                             del self.ctx.citations[key]
                                 if not refs and observation == _WITHHELD:
                                     status = "failed"
+                        receipt = (
+                            _requirement_receipt(observation)
+                            if self.ctx.requirement_ledger and call.name == "decomposed_search" else {}
+                        )
                         yield {"type": "tool_end", "step": step, "name": call.name, "status": status,
-                               "preview": {"ok": "Evidence checked", "empty": "No evidence", "failed": "Tool failed"}[status]}
-                        steps.append({"step": step, "tool": call.name, "status": status})
+                               "preview": {"ok": "Evidence checked", "empty": "No evidence", "failed": "Tool failed"}[status],
+                               **receipt}
+                        steps.append({"step": step, "tool": call.name, "status": status, **receipt})
                     else:
                         observation = _UNAUTHORIZED
                     if budget is None:

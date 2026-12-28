@@ -127,6 +127,10 @@ def test_failed_index_attempt_marks_cache_unavailable_until_a_successful_mutatio
     assert svc.ingest([doc], with_graph=False).failed == 1
     assert corpus_cache_revision(svc.root) is None
     assert svc._cache_mode("lexical", None) is None
+    calls = len(svc.llm.calls)
+    unavailable = list(svc.stream_query("fixture catalog question", mode="lexical"))
+    assert unavailable[-1]["error_code"] == "corpus_recovery_required"
+    assert not unavailable[-1]["citations"] and len(svc.llm.calls) == calls
     monkeypatch.setattr(svc.vector, "add", original_add)
     assert svc.ingest([doc], with_graph=False).indexed == 1
     assert _query(svc) == (False, "after repair")

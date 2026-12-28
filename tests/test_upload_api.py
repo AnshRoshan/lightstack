@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import Mock
 
 from conftest import FakeEmbeddings, FakeLLM
 from fastapi.testclient import TestClient
@@ -143,3 +144,71 @@ def test_upload_uses_configured_local_ocr_options_without_changing_stage(app_con
         assert _index(client, [staged["upload_id"]]).json()["ok"]
         assert seen[0]["offline"] is True
         assert seen[0]["ocr_options"] == app_config.ocr.options()
+
+
+def test_preview_is_nonmutating_and_optional_exact_binding_fences_index(app_config, monkeypatch):
+    svc = _service(app_config)
+    svc._embeddings.embed = Mock(wraps=svc._embeddings.embed)
+    with _client(svc) as client:
+        staged = _upload(client, "fixture.csv", b"name,value\nfirst,10\n").json()
+        upload_id = staged["upload_id"]
+        preview = client.post("/api/uploads/preview", json={"upload_id": upload_id})
+        assert preview.status_code == 200 and preview.headers["cache-control"] == "no-store"
+        result = preview.json()
+        assert result["indexed"] is False and result["located_chunks"] == 2
+        assert result["samples"][1]["locator"]["start_row"] == 2
+        assert str(svc.root) not in repr(result)
+        assert svc._pipeline is None and not (svc.root / "manifest.jsonl").exists()
+        svc._embeddings.embed.assert_not_called()
+        assert not svc.llm.calls
+        assert client.get("/api/uploads").json()["uploads"] == [staged]
+        receipt = result["preview_binding"]
+        request = {"upload_ids": [upload_id], "preview_bindings": {upload_id: receipt}}
+        original_size = svc.cfg.chunking.size
+        svc.cfg.chunking.size = original_size + 4
+        assert client.post("/api/uploads/index", json=request).status_code == 409
+        assert not (svc.root / "manifest.jsonl").exists()
+        svc.cfg.chunking.size = original_size
+        from lightstack.web import upload_preview
+
+        original_parse = upload_preview.parse_upload_document
+
+        def changed(*args, **kwargs):
+            doc = original_parse(*args, **kwargs)
+            doc.segments[1].text = "different extraction"
+            return doc
+
+        with monkeypatch.context() as patch:
+            patch.setattr(upload_preview, "parse_upload_document", changed)
+            assert client.post("/api/uploads/index", json=request).status_code == 409
+        assert not (svc.root / "manifest.jsonl").exists()
+        assert client.get("/api/uploads").json()["uploads"] == [staged]
+        assert client.post("/api/uploads/index", json=request).json()["ok"]
+        assert client.post("/api/uploads/preview", json={"upload_id": upload_id}).status_code == 404
+
+
+def test_preview_obeys_auth_and_offline_policy(app_config):
+    svc = _service(app_config, offline=False)
+    svc.cfg.server.auth_token = "fixture"
+    auth = {"Authorization": "Bearer fixture"}
+    with _client(svc) as client:
+        staged = _upload(client, "sample.txt", b"local", **auth).json()
+        assert client.post("/api/uploads/preview", json={"upload_id": staged["upload_id"]}).status_code == 401
+        assert client.post("/api/uploads/preview", json={"upload_id": staged["upload_id"]}, headers=auth).status_code == 409
+        assert svc._pipeline is None
+
+
+def test_busy_preview_limit_rejects_before_parsing_or_consuming(app_config, monkeypatch):
+    from lightstack.web import app as web_app
+
+    slots = Mock()
+    slots.acquire.return_value = False
+    monkeypatch.setattr(web_app, "BoundedSemaphore", lambda _: slots)
+    svc = _service(app_config)
+    with _client(svc) as client:
+        staged = _upload(client, "sample.txt", b"local").json()
+        assert client.post("/api/uploads/preview", json={"upload_id": staged["upload_id"]}).status_code == 409
+        slots.acquire.assert_called_once_with(blocking=False)
+        slots.release.assert_not_called()
+        assert svc._pipeline is None
+        assert client.get("/api/uploads").json()["uploads"] == [staged]

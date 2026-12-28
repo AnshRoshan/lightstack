@@ -199,7 +199,11 @@ class LexicalStore:
             self.validate_profile()
             if self._index is None:
                 return []
-        index = self._open()
+        if self._index is None:
+            self.validate_profile()
+        if self._index is None:
+            return []
+        index = self._index
         if self._profile in {UNICODE_PROFILE, TABLE_PROFILE}:
             q = unicodedata.normalize("NFC", q)
             fields = list(_UNICODE_SEARCH_FIELDS)
@@ -240,7 +244,11 @@ class LexicalStore:
         match = _IDENTIFIER.fullmatch(identifier)
         if match is None or top_k <= 0:
             return []
-        index = self._open()
+        if self._index is None:
+            self.validate_profile()
+        if self._index is None:
+            return []
+        index = self._index
         terms = [term.lower() for term in match.groups()]
         parsed = tantivy.Query.boolean_query([
             (tantivy.Occur.Should, tantivy.Query.phrase_query(index.schema, field, terms))
@@ -338,7 +346,11 @@ class LexicalStore:
     def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
         if not ids:
             return []
-        index = self._open()
+        if self._index is None:
+            self.validate_profile()
+        if self._index is None:
+            return []
+        index = self._index
         searcher = index.searcher()
         found: dict[str, dict[str, Any]] = {}
         for cid in ids:
@@ -361,7 +373,11 @@ class LexicalStore:
         if observed is None or not isinstance(doc_id, str) or not doc_id or not isinstance(source, str) or not source:
             return []
         metadata = json.dumps({"locator": observed}, ensure_ascii=False, sort_keys=True)
-        index = self._open()
+        if self._index is None:
+            self.validate_profile()
+        if self._index is None:
+            return []
+        index = self._index
         query = tantivy.Query.boolean_query([
             (tantivy.Occur.Must, tantivy.Query.term_query(index.schema, field, value, index_option="basic"))
             for field, value in (("kind", "page"), ("doc_id", doc_id), ("source", source), ("meta", metadata))
@@ -370,9 +386,9 @@ class LexicalStore:
         return [self._project(searcher.doc(addr).to_dict(), 0.0) for _, addr in searcher.search(query, 2).hits]
 
     def count(self) -> int:
-        if self._index is None and not self.dir.exists():
-            return 0
-        return self._open().searcher().num_docs
+        if self._index is None:
+            self.validate_profile()
+        return self._index.searcher().num_docs if self._index is not None else 0
 
     def clear(self) -> None:
         with self._open_lock:

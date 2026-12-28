@@ -22,6 +22,7 @@ from .ingestion.parsers import MAX_PDF_PAGES, collect_files, parse_file
 from .provenance import normalize_locator
 from .providers.embeddings import EmbeddingProvider
 from .providers.llm import LLMProvider
+from .source_reconciliation import SourceByteReceipt, receipt_from_metadata
 from .stores.graph.base import GraphStore
 from .stores.lexical import LEGACY_PROFILE, TABLE_PROFILE, LexicalStore
 from .stores.vector import VectorStore
@@ -489,6 +490,7 @@ class IngestionPipeline:
         force: bool = False,
         *,
         parse_failures: list[tuple[Path, str]] | None = None,
+        _captured_receipts: dict[str, SourceByteReceipt] | None = None,
     ) -> IngestStats:
         # Refuse incompatible existing lexical schemas before any corpus mutation.
         self.lexical.validate_profile()
@@ -537,6 +539,8 @@ class IngestionPipeline:
                 if warning not in stats.warnings:
                     stats.warnings.append(warning)
             content_hash = _document_content_hash(doc)
+            receipt = (_captured_receipts or {}).get(doc.source)
+            source_receipt = receipt.metadata() if receipt is not None else None
             aliases = paths_by_id.get(doc.id, set()) - {doc.source}
             prior = manifest.get(doc.source)
             prior_rows = [manifest[path] for path in sorted(aliases)]
@@ -548,6 +552,7 @@ class IngestionPipeline:
                 and prior
                 and not prior.get("pending")
                 and prior.get("hash") == content_hash
+                and prior.get("source_receipt") == source_receipt
                 and (prior.get("profile") == profile or "profile" not in prior)
                 and prior.get("title", doc.title) == doc.title
                 and prior.get("doc_id") == doc.id
@@ -581,6 +586,8 @@ class IngestionPipeline:
             }
             if extraction is not None:
                 row["extraction"] = extraction
+            if source_receipt is not None:
+                row["source_receipt"] = source_receipt
             if retired:
                 row["retired_ids"] = sorted(retired)
             row["graph_indexed"] = False
@@ -814,6 +821,7 @@ class IngestionPipeline:
         files = collect_files(paths, recursive=recursive)
         docs: list[Document] = []
         failures = []
+        captured_receipts: dict[str, SourceByteReceipt] = {}
         for path in files:
             try:
                 options = self.cfg.ocr.options()
@@ -824,12 +832,23 @@ class IngestionPipeline:
                     kwargs["ocr_options"] = options
                 if self.cfg.index.lexical_profile == TABLE_PROFILE:
                     kwargs["table_headers"] = True
-                docs.append(parse_file(path, **kwargs))
+                if self.cfg.index.capture_source_receipts:
+                    from .ingestion.source_snapshot import capture_source_document
+
+                    document = capture_source_document(path, lambda captured, options=kwargs: parse_file(captured, **options))
+                    receipt = receipt_from_metadata(document.metadata.pop("source_receipt", None))
+                    if receipt is None:
+                        raise ValueError("source snapshot did not produce a verified byte receipt")
+                    captured_receipts[document.source] = receipt
+                    docs.append(document)
+                else:
+                    docs.append(parse_file(path, **kwargs))
             except Exception as e:
                 log.warning("parse failed %s: %s", path, e)
                 failures.append((path, f"{path}: {e}"))
         return self.index_documents(
-            docs, enrich=enrich, with_graph=with_graph, force=force, parse_failures=failures
+            docs, enrich=enrich, with_graph=with_graph, force=force, parse_failures=failures,
+            _captured_receipts=captured_receipts,
         )
 
     def ingest_url(

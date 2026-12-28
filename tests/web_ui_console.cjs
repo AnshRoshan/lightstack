@@ -18,7 +18,7 @@ class Node {
  insertAdjacentHTML(_,s){this._html+=s}
  querySelector(s){if(s==='.bubble'){if(!this.bubble){this.bubble=new Node('bubble');bubbles.push(this.bubble)}return this.bubble} if(s==='.trace:last-of-type')return this.children.filter(x=>x.className==='trace').at(-1)||null;return null}
 }
-const map={};const bubbles=[];for(const s of ['#messages','#srcList','#mode','#status','#sysInfo','#modeDesc','#ask','#q','#send','#btnIndex','#idxLog','#idxPaths','#idxRecursive','#idxEnrich','#idxGraph','#btnCrawl','#crawlLog','#crawlUrl','#crawlDepth','#crawlMax','#citationInspector','#citationHeading','#citationDetail','#citationBack','#uploadFiles','#uploadAvailability','#uploadDrop','#uploadSelected','#uploadQueue','#uploadLog','#stageUploads','#indexUploads','#metadataFilters','#filterSummary','#filterError','#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel'])map[s]=new Node(s);
+const map={};const bubbles=[];for(const s of ['#messages','#srcList','#mode','#status','#sysInfo','#modeDesc','#ask','#q','#send','#btnIndex','#idxLog','#idxPaths','#idxRecursive','#idxEnrich','#idxGraph','#btnCrawl','#crawlLog','#crawlUrl','#crawlDepth','#crawlMax','#citationInspector','#citationHeading','#citationDetail','#citationBack','#uploadFiles','#uploadAvailability','#uploadDrop','#uploadSelected','#uploadQueue','#uploadPreview','#uploadLog','#stageUploads','#indexUploads','#metadataFilters','#filterSummary','#filterError','#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel'])map[s]=new Node(s);
 for(const s of ['#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel'])map[s].value='';
 const document={querySelector:s=>map[s]||new Node(s),querySelectorAll:()=>[],createElement:()=>new Node(),createTextNode:s=>{const n=new Node('text');n.textContent=s;return n},getElementById:()=>null};
 const storage=new Map();const localStorage={getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)};
@@ -110,10 +110,11 @@ const response=(status,contentType='application/json',body='')=>({status,ok:stat
  assert.ok(!map['#crawlLog'].textContent.includes('OCR not performed'));
 
  const stagedID='e'.repeat(32);
- let stagedRows=[], stageCalls=0,indexCalls=0;
+ let stagedRows=[], stageCalls=0,indexCalls=0,previewCalls=0;
+ const previewBinding='a'.repeat(64);
  const selectedFile={name:'local file.txt',size:7};
  fetchImpl=async(path,opts)=>{
-   if(path==='/api/uploads')return response(200,'application/json',JSON.stringify({enabled:true,available:true,index_allowed:true,max_files:3,max_file_bytes:64,extensions:['.txt'],uploads:stagedRows}));
+   if(path==='/api/uploads')return response(200,'application/json',JSON.stringify({enabled:true,available:true,index_allowed:true,max_files:3,max_file_bytes:64,preview_max_file_bytes:64,extensions:['.txt'],uploads:stagedRows}));
    if(path==='/api/uploads?filename=local%20file.txt'){
      stageCalls++;
      assert.equal(opts.headers['Content-Type'],'application/octet-stream');
@@ -121,9 +122,14 @@ const response=(status,contentType='application/json',body='')=>({status,ok:stat
      stagedRows=[{upload_id:stagedID,filename:'local file.txt',bytes:7}];
      return response(200,'application/json',JSON.stringify(stagedRows[0]));
    }
+   if(path==='/api/uploads/preview'){
+     previewCalls++;
+     assert.deepEqual(JSON.parse(opts.body),{upload_id:stagedID});
+     return response(200,'application/json',JSON.stringify({upload_id:stagedID,filename:'local file.txt',indexed:false,scope:'parse-and-chunk-only',preview_binding:previewBinding,source_characters:7,observed_segments:1,chunks:1,located_chunks:1,unlocated_chunks:0,chunk_tokens:7,coverage:{known_partial:true},samples:[{ordinal:0,locator:{kind:'page',page:2},excerpt:'<img>',excerpt_truncated:false}]}));
+   }
    if(path==='/api/uploads/index'){
      indexCalls++;
-     assert.deepEqual(JSON.parse(opts.body),{upload_ids:[stagedID]});
+     assert.deepEqual(JSON.parse(opts.body),{upload_ids:[stagedID],preview_bindings:{[stagedID]:previewBinding}});
      stagedRows=[];
      return response(200,'application/json',JSON.stringify({ok:true,indexed:1,skipped:0}));
    }
@@ -137,6 +143,12 @@ const response=(status,contentType='application/json',body='')=>({status,ok:stat
  await map['#stageUploads'].listeners.click();
  assert.equal(stageCalls,1);assert.equal(indexCalls,0);
  assert.equal(map['#indexUploads'].disabled,true);
+ await map['#uploadQueue'].children[0].children[2].listeners.click();
+ assert.equal(previewCalls,1);assert.equal(indexCalls,0);
+ assert.ok(map['#uploadPreview'].textContent.includes('Preview only (not indexed)'));
+ assert.ok(map['#uploadPreview'].textContent.includes('Page 2'));
+ assert.ok(map['#uploadPreview'].textContent.includes('<img>'));
+ assert.equal(map['#uploadPreview'].setHTML,0);
  const checked=map['#uploadQueue'].children[0].children[0].children[0];
  checked.checked=true;checked.listeners.change();
  assert.equal(map['#indexUploads'].disabled,false);

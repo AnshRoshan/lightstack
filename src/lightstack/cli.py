@@ -331,6 +331,57 @@ def score_evidence_command(
     typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
 
 
+@app.command("score-calibration")
+def score_calibration_command(
+    fixture: Path = typer.Argument(..., help="Explicit local labeled train/held-out calibration JSON"),
+):
+    """Report empirical held-out reliability for one score profile; never activate it."""
+    from .eval.calibration import CalibrationError, score_calibration_file
+
+    try:
+        report = score_calibration_file(fixture)
+    except CalibrationError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
+
+
+@app.command("index-recovery-plan")
+def index_recovery_plan_command(
+    root: Path | None = typer.Option(None, "--root", help="Inspect this index directory"),
+    writers_stopped: bool = typer.Option(False, "--writers-stopped", help="Confirm all index writers are stopped"),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Print read-only recovery recommendations; never repair or change markers."""
+    from .config import load_config
+    from .recovery_plan import plan_index_recovery
+
+    directory = root if root is not None else load_config(_effective_config(config)).resolved_root()
+    report = plan_index_recovery(directory, writers_stopped=writers_stopped)
+    typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
+
+
+@app.command("source-reconcile")
+def source_reconcile_command(
+    folder: Path = typer.Argument(..., help="Explicit local source folder to inspect"),
+    root: Path | None = typer.Option(None, "--root", help="Inspect this committed index directory"),
+    writers_stopped: bool = typer.Option(False, "--writers-stopped", help="Confirm all index writers are stopped"),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Compare exact source bytes to committed receipts; dry run only."""
+    from .config import load_config
+    from .errors import LightStackError
+    from .source_reconciliation import reconcile_index
+
+    try:
+        directory = root if root is not None else load_config(_effective_config(config)).resolved_root()
+        report = reconcile_index(directory, folder, writers_stopped=writers_stopped)
+    except LightStackError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps(report.report(), ensure_ascii=True, indent=2))
+
+
 @app.command()
 def reset(
     yes: bool = typer.Option(False, "--yes", "-y", prompt=False),

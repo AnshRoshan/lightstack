@@ -206,8 +206,18 @@ def run_efficiency_benchmark(
         goldens.append((doc_id, identifier, source))
 
     started = perf_counter()
+    mark_corpus_revision(root, ready=False)
     lexical.add(lexical_rows)
     vectors.add(vector_rows, embeddings.embed([row["text"] for row in vector_rows]))
+    # This deliberately built native fixture still needs an exact publication
+    # journal before service retrieval can trust it.
+    from ..pipeline import embedding_profile
+
+    profile = embedding_profile(AppConfig(mode="local").resolve_providers(), embeddings)
+    (root / "manifest.jsonl").write_text("".join(
+        json.dumps({"path": source, "doc_id": doc_id, "chunks": 1, "embedding_profile": profile}) + "\n"
+        for doc_id, _, source in goldens
+    ), encoding="utf8")
     mark_corpus_revision(root, ready=True)
     index_seconds = perf_counter() - started
 

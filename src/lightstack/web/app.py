@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from secrets import compare_digest
+from threading import BoundedSemaphore
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
@@ -25,6 +26,7 @@ from ..config import ServerConfig
 from ..metadata_filters import MetadataFilter
 from ..service import ALL_MODES, LightStack, ServiceBusy
 from ..utils import get_logger
+from .upload_preview import MAX_PREVIEW_FILE_BYTES, preview_staged_upload
 from .upload_staging import UPLOAD_EXTENSIONS, UploadError, UploadStaging
 
 log = get_logger("lightstack.web")
@@ -63,14 +65,16 @@ class CrawlRequest(BaseModel):
 
 
 UploadID = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+PreviewBinding = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 
 
 class UploadIndexRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     upload_ids: list[UploadID] = Field(min_length=1, max_length=64)
+    preview_bindings: dict[UploadID, PreviewBinding] = Field(default_factory=dict, max_length=64)
 
 
-class UploadDiscardRequest(BaseModel):
+class UploadSelectionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     upload_id: UploadID
 
@@ -209,6 +213,7 @@ def create_app(service: LightStack | None = None) -> FastAPI:
 
     server = ServerConfig.model_validate(svc.cfg.server.model_dump())
     staging: UploadStaging | None = None
+    preview_slots = BoundedSemaphore(2)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -309,6 +314,7 @@ def create_app(service: LightStack | None = None) -> FastAPI:
             "max_file_bytes": server.upload_max_file_bytes,
             "max_total_bytes": server.upload_max_total_bytes,
             "max_files": server.upload_max_files,
+            "preview_max_file_bytes": MAX_PREVIEW_FILE_BYTES,
             "uploads": staging.list() if staging is not None else [],
         }
 
@@ -320,9 +326,20 @@ def create_app(service: LightStack | None = None) -> FastAPI:
         return upload.public()
 
     @app.post("/api/uploads/discard")
-    def discard_upload(req: UploadDiscardRequest) -> dict[str, bool]:
+    def discard_upload(req: UploadSelectionRequest) -> dict[str, bool]:
         active_staging().discard(req.upload_id)
         return {"ok": True}
+
+    @app.post("/api/uploads/preview")
+    def preview_upload(req: UploadSelectionRequest) -> dict[str, Any]:
+        store = active_staging()
+        if not preview_slots.acquire(blocking=False):
+            raise HTTPException(409, "Local previews are busy; retry after they complete.")
+        try:
+            with store.claim([req.upload_id]) as uploads:
+                return preview_staged_upload(uploads[0], svc.cfg)
+        finally:
+            preview_slots.release()
 
     @app.post("/api/uploads/index")
     def index_uploads(req: UploadIndexRequest) -> dict[str, Any]:
@@ -331,7 +348,7 @@ def create_app(service: LightStack | None = None) -> FastAPI:
             raise HTTPException(409, "Upload indexing requires the offline runtime policy.")
         try:
             with store.claim(req.upload_ids) as uploads:
-                stats = svc.index_uploaded_paths([(upload.path, upload.source) for upload in uploads])
+                stats = svc.index_uploaded_paths(uploads, preview_bindings=req.preview_bindings)
                 result = asdict(stats)
                 if stats.failed:
                     result["errors"] = ["Some staged files could not be indexed. Check the local server logs."]
