@@ -234,3 +234,70 @@ def test_actual_table_profile_matrix_preserves_qualified_row_identity(app_config
     assert all(profile["metrics"]["all_evidence"] == 1 for profile in report["profiles"].values())
     output = json.dumps(report)
     assert "private-table.csv" not in output and "12500" not in output
+
+
+@pytest.mark.parametrize("variants,baseline", [
+    (["lexical", "lexical_diverse"], "lexical"),
+    (["dense", "hybrid_serial"], "hybrid_serial"),
+])
+def test_exact_only_matrix_rejects_ann_before_provider_or_retrieval(indexed, monkeypatch, variants, baseline):
+    service, cases = indexed
+    service.cfg.index.ann_enabled = True
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("ANN-enabled exact matrix must refuse before component access")
+
+    monkeypatch.setattr(LightStack, "embeddings", property(forbidden))
+    monkeypatch.setattr(LightStack, "lexical", property(forbidden))
+    monkeypatch.setattr(experiment_matrix, "_retrieve", forbidden)
+    with pytest.raises(MatrixError, match="requires exact retrieval"):
+        run_experiment_matrix(service, cases, variants=variants, baseline=baseline)
+
+
+def test_ann_enabled_during_preparation_refuses_before_retrieval(indexed, monkeypatch):
+    service, cases = indexed
+    original = experiment_matrix._check_expected
+
+    def changed(*args):
+        original(*args)
+        service.cfg.index.ann_enabled = True
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("changed ANN setting must refuse preparation")
+
+    monkeypatch.setattr(experiment_matrix, "_check_expected", changed)
+    monkeypatch.setattr(experiment_matrix, "_retrieve", forbidden)
+    with pytest.raises(MatrixError, match="requires exact retrieval"):
+        run_experiment_matrix(service, cases)
+
+
+def test_ann_enabled_during_variant_refuses_complete_matrix(indexed, monkeypatch):
+    service, cases = indexed
+    original = experiment_matrix._retrieve
+    calls = 0
+
+    def changed(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        result = original(*args, **kwargs)
+        service.cfg.index.ann_enabled = True
+        return result
+
+    monkeypatch.setattr(experiment_matrix, "_retrieve", changed)
+    with pytest.raises(MatrixError, match="requires exact retrieval"):
+        run_experiment_matrix(service, cases)
+    assert calls == 1
+
+
+def test_ann_enabled_during_aggregation_refuses_result(indexed, monkeypatch):
+    service, cases = indexed
+    original = experiment_matrix._aggregate
+
+    def changed(*args):
+        value = original(*args)
+        service.cfg.index.ann_enabled = True
+        return value
+
+    monkeypatch.setattr(experiment_matrix, "_aggregate", changed)
+    with pytest.raises(MatrixError, match="requires exact retrieval"):
+        run_experiment_matrix(service, cases)

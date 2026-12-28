@@ -24,7 +24,7 @@ from types import SimpleNamespace
 def synthetic_pdf(pages: int, lines: int) -> bytes:
     """A real, deterministic text-layer PDF with unique page and row markers."""
     if not 1 <= pages <= 2000 or not 1 <= lines <= 45:
-        raise ValueError("pages must be 1–2000 and lines must be 1–45")
+        raise ValueError("pages must be 1-2000 and lines must be 1-45")
     font = 3 + 2 * pages
     kids = " ".join(f"{3 + i} 0 R" for i in range(pages))
     objects = [
@@ -163,7 +163,7 @@ def main() -> None:
         with tempfile.TemporaryDirectory(prefix="lightstack-pdf-bench-") as directory:
             path = Path(directory) / "synthetic.pdf"
             path.write_bytes(synthetic_pdf(args.pages, args.lines))
-            child = subprocess.run(
+            child = subprocess.run(  # noqa: S603 - fixed Python executable and owned synthetic fixture, no shell
                 [sys.executable, "-B", str(Path(__file__).resolve()), "--pages", str(args.pages),
                  "--lines", str(args.lines), "--parse-fixture", str(path)],
                 check=True,

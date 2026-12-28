@@ -375,6 +375,24 @@ def table_stat(
     if not isinstance(column, str) or not column or len(column) > 256:
         raise TableError("an exact column header is required")
     path, data = _snapshot(file)
+    return table_stat_bytes(path, data, column=column, operation=operation, sheet=sheet, cell_range=cell_range)
+
+
+def table_stat_bytes(
+    source: str | Path, data: bytes, *, column: str, operation: str, sheet: str | None = None,
+    cell_range: str | None = None,
+) -> dict[str, Any]:
+    """Compute from supplied immutable bytes; source is a display label only."""
+    if not isinstance(operation, str) or operation.upper() not in _OPERATIONS:
+        raise TableError("operation must be COUNT, SUM, MIN, MAX or AVG")
+    operation = operation.upper()
+    if not isinstance(column, str) or not column or len(column) > 256:
+        raise TableError("an exact column header is required")
+    path = Path(source)
+    if path.suffix.lower() not in {".csv", ".xlsx"}:
+        raise TableError("table input must be a CSV or XLSX file")
+    if type(data) is not bytes or len(data) > MAX_TABLE_BYTES:
+        raise TableError("table input exceeds the immutable snapshot size or type limit")
     try:
         if path.suffix.lower() == ".csv":
             if sheet is not None:

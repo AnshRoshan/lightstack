@@ -1,0 +1,33 @@
+{
+  "schema": "lightstack-citation-fidelity/v1",
+  "reference_profile": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "observed_profile": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "references": [
+    {"source": "fixtures/policy.pdf", "locator": {"kind": "page", "page": 1}, "segments": ["Travel reimbursement is limited to 45 credits.", "Policy revision 4."]},
+    {"source": "fixtures/policy.pdf", "locator": {"kind": "page", "page": 2}, "segments": ["Overnight accommodation requires prior approval.", "Policy revision 4."]},
+    {"source": "fixtures/training.pptx", "locator": {"kind": "slide", "slide": 3}, "segments": ["Submit receipts within ten working days."]},
+    {"source": "fixtures/leave.docx", "locator": {"kind": "section", "section": "Leave > Exceptions"}, "segments": ["Approval must be recorded before departure."]},
+    {"source": "fixtures/budget.xlsx", "locator": {"kind": "sheet", "sheet": "Budget", "start_row": 2, "end_row": 2, "start_col": 1, "end_col": 2}, "segments": ["Quartz | 729"]},
+    {"source": "fixtures/sales.csv", "locator": {"kind": "csv", "start_row": 2, "end_row": 2, "start_col": 1, "end_col": 2}, "segments": ["Indigo | 451"]}
+  ],
+  "turns": [
+    {"id": "turn-1", "outcome": "answered", "citations": [
+      {"ref_id": "S1", "source": "fixtures/policy.pdf", "locator": {"kind": "page", "page": 1}, "snippet": "45 credits."},
+      {"ref_id": "S2", "source": "fixtures/policy.pdf", "locator": {"kind": "page", "page": 1}, "snippet": "Overnight accommodation requires prior approval."},
+      {"ref_id": "S3", "source": "fixtures/policy.pdf", "locator": {"kind": "page", "page": 1}, "snippet": "Policy revision 4."}
+    ]},
+    {"id": "turn-2", "outcome": "answered", "citations": [
+      {"ref_id": "S1", "source": "fixtures/training.pptx", "locator": {"kind": "slide", "slide": 3}, "snippet": "ten working days."},
+      {"ref_id": "S2", "source": "fixtures/leave.docx", "locator": {"kind": "section", "section": "Leave > Exceptions"}, "snippet": "Approval must be recorded"},
+      {"ref_id": "S3", "source": "fixtures/budget.xlsx", "locator": {"kind": "sheet", "sheet": "Budget", "start_row": 2, "end_row": 2, "start_col": 1, "end_col": 2}, "snippet": "Quartz | 729"},
+      {"ref_id": "S4", "source": "fixtures/sales.csv", "locator": {"kind": "csv", "start_row": 2, "end_row": 2, "start_col": 1, "end_col": 2}, "snippet": "Indigo | 541"}
+    ]},
+    {"id": "turn-3", "outcome": "answered", "citations": [
+      {"ref_id": "S1", "source": "fixtures/policy.pdf", "locator": null, "snippet": "45 credits."},
+      {"ref_id": "S2", "source": "another/policy.pdf", "locator": {"kind": "page", "page": 1}, "snippet": "45 credits."},
+      {"ref_id": "S3", "source": "fixtures/policy.pdf", "locator": {"kind": "page", "page": 5}, "snippet": "45 credits."}
+    ]},
+    {"id": "turn-4", "outcome": "abstained", "citations": []},
+    {"id": "turn-5", "outcome": "answered", "citations": []}
+  ]
+}
