@@ -15,6 +15,7 @@ from ..provenance import normalize_locator
 from ..providers.reranker import rerank_or_original
 from ..types import RetrievedItem
 from ..utils import get_logger
+from .diversity import diversity_candidate_window, select_diverse_evidence
 from .lexical_rag import search_chunks
 
 log = get_logger("lightstack.vector_rag")
@@ -64,12 +65,19 @@ def semantic_search(
     reranker=None,
     *,
     on_degraded: Callable[[], None] | None = None,
+    diverse_evidence: bool = False,
 ) -> list[RetrievedItem]:
     if top_k <= 0 or not query.strip():
         return []
-    limit = max(top_k * 2, 20) if reranker is not None else top_k
+    limit = (
+        max(top_k * 2, 20) if reranker is not None
+        else diversity_candidate_window(top_k, enabled=diverse_evidence)
+    )
     items = _dense_items(embeddings, vector_store, query, limit)
-    return rerank_or_original(reranker, query, items, on_degraded=on_degraded)[:top_k]
+    ranked = rerank_or_original(reranker, query, items, on_degraded=on_degraded)
+    return select_diverse_evidence(
+        ranked, top_k, enabled=diverse_evidence and (reranker is None or ranked is not items),
+    )
 
 
 def _rank_key(item: RetrievedItem) -> tuple[str, ...]:
@@ -148,6 +156,7 @@ def hybrid_search(
     *,
     parallel: bool = False,
     on_degraded: Callable[[], None] | None = None,
+    diverse_evidence: bool = False,
 ) -> list[RetrievedItem]:
     """Search both stores, optionally overlapping a thread-safe lexical read with dense search."""
     if top_k <= 0 or not query.strip():
@@ -192,6 +201,10 @@ def hybrid_search(
             if key not in seen:
                 seen.add(key)
                 ranked.append(replace(item, locator=locators[key]))
-    return rerank_or_original(
+    reranked = rerank_or_original(
         reranker, query, ranked, on_degraded=None if retrieval_degraded else on_degraded,
-    )[:top_k]
+    )
+    return select_diverse_evidence(
+        reranked, top_k,
+        enabled=diverse_evidence and not retrieval_degraded and (reranker is None or reranked is not ranked),
+    )

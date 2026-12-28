@@ -36,11 +36,11 @@ from .providers.embeddings import EmbeddingProvider, make_embedding_provider
 from .providers.llm import LLMProvider, make_llm_provider, read_stream_result
 from .providers.reranker import Reranker, make_reranker
 from .stores.graph.base import GraphStore
-from .stores.lexical import LexicalStore
+from .stores.lexical import LEGACY_PROFILE, LexicalStore
 from .stores.sql_catalog import SQLCatalog
 from .stores.vector import VectorStore
 from .types import Answer, RetrievedItem
-from .utils import get_logger
+from .utils import get_logger, sha1
 
 log = get_logger("lightstack.service")
 
@@ -184,14 +184,17 @@ class LightStack:
     def reranker(self) -> Reranker:
         with self._components_lock:
             if self._reranker is None:
-                self._reranker = make_reranker(self.cfg.rerank.provider, self.cfg.rerank.model, offline=self.cfg.runtime.offline)
+                self._reranker = make_reranker(
+                    self.cfg.rerank.provider, self.cfg.rerank.model, offline=self.cfg.runtime.offline,
+                    max_candidates=self.cfg.rerank.max_candidates,
+                )
             return self._reranker
 
     @property
     def lexical(self) -> LexicalStore:
         with self._components_lock:
             if self._lexical is None:
-                self._lexical = LexicalStore(self.root)
+                self._lexical = LexicalStore(self.root, profile=self.cfg.index.lexical_profile)
             return self._lexical
 
     @property
@@ -264,6 +267,29 @@ class LightStack:
         with self._operation(write=True):
             return self.pipeline.ingest_url(url, depth=depth, max_pages=max_pages, enrich=enrich)
 
+    def index_uploaded_paths(self, uploads: list[tuple[Path, str]]) -> IngestStats:
+        """Index an explicit trusted staging lease without publishing server paths."""
+        if not self.cfg.runtime.offline:
+            raise ConfigError("Upload indexing requires offline runtime policy.")
+        from .ingestion.parsers import parse_file
+
+        with self._operation(write=True):
+            ocr = self.cfg.ocr.options()
+            docs = []
+            failures = 0
+            for path, source in uploads:
+                try:
+                    doc = parse_file(path, offline=True, ocr_options=ocr) if ocr is not None else parse_file(path, offline=True)
+                    doc.id, doc.source = 'd' + sha1(source)[:20], source
+                    docs.append(doc)
+                except Exception as exc:
+                    log.warning("staged upload parse failed (%s)", type(exc).__name__)
+                    failures += 1
+            if failures:
+                # Do not begin a corpus modification when any input cannot be parsed.
+                return IngestStats(files_seen=len(uploads), failed=failures, errors=["Some staged files could not be parsed."])
+            return self.pipeline.index_documents(docs, enrich=False, with_graph=False)
+
     def _graph_is_stale(self) -> bool:
         return graph_snapshot_stale(self.root)
 
@@ -293,6 +319,7 @@ class LightStack:
             max_steps=self.cfg.agent.max_steps,
             strip_refinement=self.cfg.agent.strip_refinement,
             parallel_hybrid=self.cfg.agent.parallel_hybrid,
+            diverse_evidence=self.cfg.agent.diverse_evidence,
             offline=self.cfg.runtime.offline,
             prompt_budget=PromptBudget.from_config(self.cfg.llm),
         )
@@ -325,6 +352,8 @@ class LightStack:
             mode="json", include={"mode", "vertical", "embedding", "llm", "rerank", "graph", "agent", "generation", "runtime"}
         )
         settings["database_names"] = sorted(self.cfg.databases)
+        if self.cfg.index.lexical_profile != LEGACY_PROFILE:
+            settings["lexical_profile"] = self.cfg.index.lexical_profile
         payload = json.dumps(
             [revision, mode, top_k or self.cfg.agent.top_k, settings],
             sort_keys=True, separators=(",", ":"),
@@ -352,6 +381,12 @@ class LightStack:
             return None
         settings = self.cfg.model_dump(mode="json", include={"mode", "embedding", "rerank", "chunking"})
         settings["parallel_hybrid"] = self.cfg.agent.parallel_hybrid if mode == "hybrid" else False
+        if self.cfg.index.lexical_profile != LEGACY_PROFILE:
+            settings["lexical_profile"] = self.cfg.index.lexical_profile
+        if self.cfg.agent.diverse_evidence:
+            from .retrieval.diversity import DIVERSITY_PROFILE
+
+            settings["diversity_profile"] = DIVERSITY_PROFILE
         if mode in {"vector", "hybrid"}:
             settings["embedding_profile"] = embedding_profile(self.cfg, self.embeddings)
         payload = json.dumps([1, revision, question, mode, k, settings], sort_keys=True, separators=(",", ":"))
@@ -460,6 +495,15 @@ class LightStack:
         mode = (mode or "auto").lower()
         if mode not in ALL_MODES:
             yield {"type": "error", "message": f"unknown mode {mode!r}; valid: {sorted(ALL_MODES)}"}
+            return
+
+        try:
+            self.lexical.validate_profile()
+        except LightStackError:
+            yield {
+                "type": "error", "code": "lexical_profile_mismatch",
+                "message": "The lexical index profile is incompatible; explicit reset and re-index required.",
+            }
             return
 
         try:
@@ -730,6 +774,7 @@ class LightStack:
             return semantic_search(
                 self.embeddings, self.vector, question, k,
                 reranker=self._direct_reranker(), on_degraded=on_degraded,
+                diverse_evidence=self.cfg.agent.diverse_evidence,
             ), extra_context
         if mode == "lexical":
             if exact_identifier is not None:
@@ -750,12 +795,14 @@ class LightStack:
                 return matched[:k], extra_context
             return search_chunks(
                 self.lexical, question, k, reranker=self._direct_reranker(), on_degraded=on_degraded,
+                diverse_evidence=self.cfg.agent.diverse_evidence,
             ), extra_context
         if mode == "hybrid":
             return hybrid_search(
                 self.embeddings, self.vector, self.lexical, question, k,
                 reranker=self._direct_reranker(), on_degraded=on_degraded,
                 parallel=self.cfg.agent.parallel_hybrid,
+                diverse_evidence=self.cfg.agent.diverse_evidence,
             ), extra_context
         if mode in {"graph", "global"}:
             graph = None if self._graph_is_stale() else self.graph
@@ -1025,6 +1072,13 @@ class LightStack:
         mark_corpus_revision(self.root, ready=False)
         self.lexical.clear()
         self.vector.clear()
+        from .embedding_reuse import CACHE_FILENAME
+
+        # This derived local data belongs to the index even when the optional
+        # reuse feature has since been disabled. Clear SQLite crash sidecars
+        # under the same write gate before certifying the reset as complete.
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            (self.root / (CACHE_FILENAME + suffix)).unlink(missing_ok=True)
         invalidated = self.root / "graph-invalidated"
         if self.cfg.graph.backend == "sqlite":
             if self._graph is not None:

@@ -18,11 +18,11 @@ class Node {
  insertAdjacentHTML(_,s){this._html+=s}
  querySelector(s){if(s==='.bubble'){if(!this.bubble){this.bubble=new Node('bubble');bubbles.push(this.bubble)}return this.bubble} if(s==='.trace:last-of-type')return this.children.filter(x=>x.className==='trace').at(-1)||null;return null}
 }
-const map={};const bubbles=[];for(const s of ['#messages','#srcList','#mode','#status','#sysInfo','#modeDesc','#ask','#q','#send','#btnIndex','#idxLog','#idxPaths','#idxRecursive','#idxEnrich','#idxGraph','#btnCrawl','#crawlLog','#crawlUrl','#crawlDepth','#crawlMax','#citationInspector','#citationHeading','#citationDetail','#citationBack'])map[s]=new Node(s);
+const map={};const bubbles=[];for(const s of ['#messages','#srcList','#mode','#status','#sysInfo','#modeDesc','#ask','#q','#send','#btnIndex','#idxLog','#idxPaths','#idxRecursive','#idxEnrich','#idxGraph','#btnCrawl','#crawlLog','#crawlUrl','#crawlDepth','#crawlMax','#citationInspector','#citationHeading','#citationDetail','#citationBack','#uploadFiles','#uploadAvailability','#uploadDrop','#uploadSelected','#uploadQueue','#uploadLog','#stageUploads','#indexUploads'])map[s]=new Node(s);
 const document={querySelector:s=>map[s]||new Node(s),querySelectorAll:()=>[],createElement:()=>new Node(),createTextNode:s=>{const n=new Node('text');n.textContent=s;return n},getElementById:()=>null};
 const storage=new Map();const localStorage={getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)};
 const context={document,localStorage,crypto:{randomUUID:()=> 'session'},fetch:(...a)=>{calls.push(a);return fetchImpl(...a)},prompt:s=>{prompts.push(s);return 'TEST-TOKEN'},TextDecoder,JSON,Number,String,Array,Object,Error,console};context.globalThis=context;
-vm.runInNewContext(js+'\nglobalThis.api={ask,boot,authorizedFetch,renderSources};',context);
+vm.runInNewContext(js+'\nglobalThis.api={ask,boot,authorizedFetch,renderSources,refreshUploads};',context);
 const response=(status,contentType='application/json',body='')=>({status,ok:status>=200&&status<300,headers:{get:()=>contentType},body:contentType.startsWith('text/event-stream')?{getReader:()=>{let sent=false;return {read:async()=>{if(sent)return {done:true};sent=true;return {done:false,value:new TextEncoder().encode(body)}}}}}:null,json:async()=>JSON.parse(body||'{}')});
 (async()=>{
  let statusCalls=0;fetchImpl=async(path,opts)=>{if(path==='/api/modes')return response(200,'application/json',JSON.stringify([{id:'auto',description:'auto'}]));if(path==='/api/status'){statusCalls++;if(statusCalls===1)return response(401);assert.equal(opts.headers.Authorization,'Bearer TEST-TOKEN');return response(200,'application/json',JSON.stringify({mode:'<img>',llm:{provider:'p',model:'m'},vector_chunks:2}))}throw Error(path)};
@@ -96,11 +96,52 @@ const response=(status,contentType='application/json',body='')=>({status,ok:stat
  map['#crawlUrl'].value='https://fixture.invalid';
  map['#crawlDepth'].value='1';
  map['#crawlMax'].value='2';
- fetchImpl=async(path)=>{assert.equal(path,'/api/crawl');return response(200,'application/json',JSON.stringify({ok:true,indexed:1,skipped:0,chunks:1,partial_sources:1,textless_pdf_pages:2,warnings:['Native PDF coverage is partial.']}))};
+ fetchImpl=async(path)=>{assert.equal(path,'/api/crawl');return response(200,'application/json',JSON.stringify({ok:true,indexed:1,skipped:0,chunks:1,partial_sources:1,textless_pdf_pages:2,warnings:['Native PDF coverage is partial; OCR not performed.']}))};
  await map['#btnCrawl'].listeners.click();
- assert.ok(map['#crawlLog'].textContent.includes('2 PDF pages without native text; OCR not performed.'));
- assert.ok(map['#crawlLog'].textContent.includes('Native PDF coverage is partial.'));
+ assert.ok(map['#crawlLog'].textContent.includes('2 PDF pages without usable text.'));
+ assert.ok(map['#crawlLog'].textContent.includes('Native PDF coverage is partial; OCR not performed.'));
  assert.equal(map['#crawlLog'].setHTML,0);
+ fetchImpl=async()=>response(200,'application/json',JSON.stringify({ok:true,indexed:1,skipped:0,chunks:1,partial_sources:1,textless_pdf_pages:1,ocr_attempted_pdf_pages:2,ocr_recovered_pdf_pages:1,warnings:['OCR attempted=2, recovered=1, empty=1.']}));
+ await map['#btnCrawl'].listeners.click();
+ assert.ok(map['#crawlLog'].textContent.includes('1 PDF page without usable text.'));
+ assert.ok(map['#crawlLog'].textContent.includes('OCR attempted=2, recovered=1, empty=1.'));
+ assert.ok(map['#crawlLog'].textContent.includes('OCR attempted on 2 PDF pages. Text recovered on 1 page (accuracy not verified).'));
+ assert.ok(!map['#crawlLog'].textContent.includes('OCR not performed'));
+
+ const stagedID='e'.repeat(32);
+ let stagedRows=[], stageCalls=0,indexCalls=0;
+ const selectedFile={name:'local file.txt',size:7};
+ fetchImpl=async(path,opts)=>{
+   if(path==='/api/uploads')return response(200,'application/json',JSON.stringify({enabled:true,available:true,index_allowed:true,max_files:3,max_file_bytes:64,extensions:['.txt'],uploads:stagedRows}));
+   if(path==='/api/uploads?filename=local%20file.txt'){
+     stageCalls++;
+     assert.equal(opts.headers['Content-Type'],'application/octet-stream');
+     assert.equal(opts.body,selectedFile);
+     stagedRows=[{upload_id:stagedID,filename:'local file.txt',bytes:7}];
+     return response(200,'application/json',JSON.stringify(stagedRows[0]));
+   }
+   if(path==='/api/uploads/index'){
+     indexCalls++;
+     assert.deepEqual(JSON.parse(opts.body),{upload_ids:[stagedID]});
+     stagedRows=[];
+     return response(200,'application/json',JSON.stringify({ok:true,indexed:1,skipped:0}));
+   }
+   throw Error(path);
+ };
+ await context.api.refreshUploads();
+ map['#uploadDrop'].listeners.drop({preventDefault(){},dataTransfer:{files:[selectedFile]}});
+ assert.equal(stageCalls,0);
+ assert.equal(indexCalls,0);
+ assert.ok(map['#uploadSelected'].textContent.includes('local file.txt'));
+ await map['#stageUploads'].listeners.click();
+ assert.equal(stageCalls,1);assert.equal(indexCalls,0);
+ assert.equal(map['#indexUploads'].disabled,true);
+ const checked=map['#uploadQueue'].children[0].children[0].children[0];
+ checked.checked=true;checked.listeners.change();
+ assert.equal(map['#indexUploads'].disabled,false);
+ await map['#indexUploads'].listeners.click();
+ assert.equal(indexCalls,1);
+ assert.equal(map['#uploadQueue'].children.length,0);
 
  fetchImpl=async()=>response(500,'application/json','{"detail":"SECRET"}');await context.api.ask('q2');assert.equal(bubbles.at(-1).textContent,'Query unavailable. Check the local server logs.');assert.equal(map['#srcList'].children.length,0);
  fetchImpl=async()=>response(200,'text/event-stream',event({type:'error',message:'SECRET'}));await context.api.ask('q3');assert.equal(bubbles.at(-1).textContent,'Query failed. Check the local server logs.');

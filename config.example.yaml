@@ -10,12 +10,25 @@ mode: hybrid
 runtime:
   offline: false  # true requires mode: local and explicit local providers/artifacts
 
+ocr:
+  enabled: false             # only OCR PDF pages without native text, using installed local Tesseract
+  language: eng
+  dpi: 220
+  max_pages: 12
+  max_pixels: 8000000
+  max_total_pixels: 48000000
+  page_timeout: 12
+  document_timeout: 90
+
 embedding:
   provider: auto            # auto | sentence-transformers | openai-compatible
   model: auto               # auto -> BAAI/bge-small-en-v1.5 (local) | text-embedding-3-small (cloud)
   base_url: null            # override for any OpenAI-compatible endpoint
   api_key_env: OPENAI_API_KEY
   batch_size: 64
+  reuse_enabled: false     # opt-in ingestion cache; reset after model weight/alias changes
+  reuse_max_entries: 10000
+  reuse_max_bytes: 67108864  # vector payload budget, plus bounded SQLite metadata
 
 llm:
   provider: auto            # auto | ollama | openai | anthropic | openai-compatible
@@ -51,6 +64,7 @@ agent:
   evidence_grader: heuristic # heuristic (free) | llm (one extra LLM call per retrieval)
   fast_routing: false       # skip LLM classification only for narrowly recognized questions
   parallel_hybrid: false    # overlap dense and lexical hybrid retrieval
+  diverse_evidence: false   # defer literal redundancy at identical observed locations; preserve score/order
 
 cache:
   enabled: true             # semantic response cache for near-duplicate questions
@@ -67,6 +81,7 @@ databases: {}
 
 index:
   root: .lightstack           # where indexes/manifest/cache live
+  lexical_profile: legacy-v1  # opt-in unicode-nfc-v1 requires explicit reset/reindex
 
 server:
   host: 127.0.0.1
@@ -76,3 +91,7 @@ server:
   auth_token: null          # set via LIGHTSTACK_AUTH_TOKEN rather than committing a secret
   cors_origins: []          # exact origins only; empty = same-origin Studio
   max_request_bytes: 262144 # JSON request body limit
+  uploads_enabled: false    # staged local files; explicit indexing requires runtime.offline: true
+  upload_max_file_bytes: 52428800
+  upload_max_total_bytes: 268435456
+  upload_max_files: 64

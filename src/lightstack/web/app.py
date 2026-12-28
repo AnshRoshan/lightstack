@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from secrets import compare_digest
@@ -15,7 +16,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -23,6 +24,7 @@ from ..citation_inspection import CitationStale
 from ..config import ServerConfig
 from ..service import ALL_MODES, LightStack, ServiceBusy
 from ..utils import get_logger
+from .upload_staging import UPLOAD_EXTENSIONS, UploadError, UploadStaging
 
 log = get_logger("lightstack.web")
 
@@ -55,6 +57,19 @@ class CrawlRequest(BaseModel):
     url: str = Field(min_length=1, max_length=4096)
     depth: int = Field(default=1, ge=0, le=3)
     max_pages: int = Field(default=10, ge=1, le=100)
+
+
+UploadID = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+
+
+class UploadIndexRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    upload_ids: list[UploadID] = Field(min_length=1, max_length=64)
+
+
+class UploadDiscardRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    upload_id: UploadID
 
 
 def _loopback_ip(host: str) -> bool:
@@ -99,6 +114,8 @@ class _OperationalAPI:
         self.token = f"Bearer {server.auth_token}".encode() if server.auth_token else None
         self.origins = frozenset(server.cors_origins)
         self.max_request_bytes = server.max_request_bytes
+        self.uploads_enabled = server.uploads_enabled
+        self.upload_max_file_bytes = server.upload_max_file_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path", "")
@@ -126,9 +143,14 @@ class _OperationalAPI:
             return
 
         if scope["method"] == "POST":
+            raw_upload = path == "/api/uploads"
+            if raw_upload and not self.uploads_enabled:
+                await _error(404, "Local file staging is disabled.")(scope, receive, send)
+                return
             media_type = headers.get("content-type", "").partition(";")[0].strip().lower()
-            if media_type != "application/json":
-                await _error(415, "request must be application/json")(scope, receive, send)
+            expected_type = "application/octet-stream" if raw_upload else "application/json"
+            if media_type != expected_type:
+                await _error(415, f"request must be {expected_type}")(scope, receive, send)
                 return
             lengths = headers.getlist("content-length")
             if lengths and (
@@ -138,35 +160,37 @@ class _OperationalAPI:
                 await _error(400, "invalid content length")(scope, receive, send)
                 return
             declared = int(lengths[0]) if lengths else None
-            if declared is not None and declared > self.max_request_bytes:
+            maximum = self.upload_max_file_bytes if raw_upload else self.max_request_bytes
+            if declared is not None and declared > maximum:
                 await _error(413, "request body is too large")(scope, receive, send)
                 return
-            body = bytearray()
-            while True:
-                message = await receive()
-                if message["type"] == "http.disconnect":
+            if not raw_upload:
+                body = bytearray()
+                while True:
+                    message = await receive()
+                    if message["type"] == "http.disconnect":
+                        return
+                    data = message.get("body", b"")
+                    if len(body) + len(data) > self.max_request_bytes:
+                        await _error(413, "request body is too large")(scope, receive, send)
+                        return
+                    body.extend(data)
+                    if not message.get("more_body", False):
+                        break
+                if declared is not None and len(body) != declared:
+                    await _error(400, "invalid content length")(scope, receive, send)
                     return
-                data = message.get("body", b"")
-                if len(body) + len(data) > self.max_request_bytes:
-                    await _error(413, "request body is too large")(scope, receive, send)
-                    return
-                body.extend(data)
-                if not message.get("more_body", False):
-                    break
-            if declared is not None and len(body) != declared:
-                await _error(400, "invalid content length")(scope, receive, send)
-                return
-            upstream_receive = receive
-            delivered = False
+                upstream_receive = receive
+                delivered = False
 
-            async def bounded_receive() -> Message:
-                nonlocal delivered
-                if not delivered:
-                    delivered = True
-                    return {"type": "http.request", "body": bytes(body), "more_body": False}
-                return await upstream_receive()
+                async def bounded_receive() -> Message:
+                    nonlocal delivered
+                    if not delivered:
+                        delivered = True
+                        return {"type": "http.request", "body": bytes(body), "more_body": False}
+                    return await upstream_receive()
 
-            receive = bounded_receive
+                receive = bounded_receive
 
         async def no_store_send(message: Message) -> None:
             if message["type"] == "http.response.start":
@@ -180,8 +204,31 @@ def create_app(service: LightStack | None = None) -> FastAPI:
     svc = service or LightStack()
     from .. import __version__
 
-    app = FastAPI(title="LightStack", version=__version__, docs_url="/api/docs")
     server = ServerConfig.model_validate(svc.cfg.server.model_dump())
+    staging: UploadStaging | None = None
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        nonlocal staging
+        if server.uploads_enabled:
+            try:
+                staging = UploadStaging(
+                    svc.root / ".studio-uploads", max_file_bytes=server.upload_max_file_bytes,
+                    max_total_bytes=server.upload_max_total_bytes, max_files=server.upload_max_files,
+                )
+            except (UploadError, ValueError):
+                log.warning("Local upload staging unavailable; check its dedicated directory and quotas.")
+        try:
+            yield
+        finally:
+            if staging is not None:
+                try:
+                    staging.close()
+                except UploadError:
+                    log.warning("Local upload staging needs operator cleanup after shutdown.")
+                staging = None
+
+    app = FastAPI(title="LightStack", version=__version__, docs_url="/api/docs", lifespan=lifespan)
     app.add_middleware(_OperationalAPI, server=server)
     if server.cors_origins:
         app.add_middleware(
@@ -213,6 +260,14 @@ def create_app(service: LightStack | None = None) -> FastAPI:
 
     @app.post("/api/index")
     def index(req: IndexRequest) -> dict[str, Any]:
+        if server.uploads_enabled:
+            # Staged files are indexed only through their opaque lease endpoint.
+            try:
+                root = svc.root.resolve() / ".studio-uploads"
+                if any(Path(path).resolve().is_relative_to(root) for path in req.paths):
+                    raise HTTPException(400, "Use the staged upload index action for these files.")
+            except (OSError, RuntimeError) as e:
+                raise HTTPException(400, "Invalid index path.") from e
         try:
             stats = svc.ingest(
                 req.paths,
@@ -230,6 +285,63 @@ def create_app(service: LightStack | None = None) -> FastAPI:
         except Exception as e:
             log.exception("index failed")
             raise HTTPException(500, "Indexing failed. Check the local server logs.") from e
+
+    def active_staging() -> UploadStaging:
+        if not server.uploads_enabled:
+            raise HTTPException(404, "Local file staging is disabled.")
+        if staging is None:
+            raise HTTPException(503, "Local upload staging is unavailable.")
+        return staging
+
+    @app.exception_handler(UploadError)
+    async def upload_error(_request: Request, exc: UploadError) -> JSONResponse:
+        return _error(exc.status, str(exc))
+
+    @app.get("/api/uploads")
+    def list_uploads() -> dict[str, Any]:
+        return {
+            "enabled": server.uploads_enabled, "available": staging is not None,
+            "index_allowed": staging is not None and svc.cfg.runtime.offline,
+            "extensions": sorted(UPLOAD_EXTENSIONS),
+            "max_file_bytes": server.upload_max_file_bytes,
+            "max_total_bytes": server.upload_max_total_bytes,
+            "max_files": server.upload_max_files,
+            "uploads": staging.list() if staging is not None else [],
+        }
+
+    @app.post("/api/uploads")
+    async def stage_upload(request: Request, filename: str) -> dict[str, Any]:
+        store = active_staging()
+        declared = request.headers.get("content-length")
+        upload = await store.stage(filename, request.stream(), int(declared) if declared is not None else None)
+        return upload.public()
+
+    @app.post("/api/uploads/discard")
+    def discard_upload(req: UploadDiscardRequest) -> dict[str, bool]:
+        active_staging().discard(req.upload_id)
+        return {"ok": True}
+
+    @app.post("/api/uploads/index")
+    def index_uploads(req: UploadIndexRequest) -> dict[str, Any]:
+        store = active_staging()
+        if not svc.cfg.runtime.offline:
+            raise HTTPException(409, "Upload indexing requires the offline runtime policy.")
+        try:
+            with store.claim(req.upload_ids) as uploads:
+                stats = svc.index_uploaded_paths([(upload.path, upload.source) for upload in uploads])
+                result = asdict(stats)
+                if stats.failed:
+                    result["errors"] = ["Some staged files could not be indexed. Check the local server logs."]
+                else:
+                    store.consume(uploads)
+                return {"ok": stats.failed == 0, **result}
+        except ServiceBusy as e:
+            raise HTTPException(409, _BUSY_ERROR) from e
+        except UploadError:
+            raise
+        except Exception as e:
+            log.warning("staged upload indexing failed (%s)", type(e).__name__)
+            raise HTTPException(500, "Upload indexing failed. Check the local server logs.") from e
 
     @app.post("/api/crawl")
     def crawl(req: CrawlRequest) -> dict[str, Any]:

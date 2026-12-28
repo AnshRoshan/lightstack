@@ -27,6 +27,9 @@ class MemoryStore:
         self.fail_add = False
         self.fail_validate = False
 
+    def validate_profile(self):
+        pass
+
     def validate_batch(self, count, vectors):
         if self.fail_validate or len(vectors) != count:
             raise ValueError("fictional incompatible embedding batch")

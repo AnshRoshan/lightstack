@@ -23,7 +23,7 @@ from .provenance import normalize_locator
 from .providers.embeddings import EmbeddingProvider
 from .providers.llm import LLMProvider
 from .stores.graph.base import GraphStore
-from .stores.lexical import LexicalStore
+from .stores.lexical import LEGACY_PROFILE, LexicalStore
 from .stores.vector import VectorStore
 from .types import Document
 from .utils import get_logger, load_jsonl, new_doc_id, now_iso, sha1, tokenizer_profile
@@ -55,6 +55,62 @@ def _native_pdf_coverage(count: object, textless: object, ocr: object) -> dict |
         "textless_pages": sorted(textless),
         "ocr_performed": False,
     }
+
+
+_OCR_STATUS_FIELDS = (
+    "native_textless_pages", "textless_pages", "ocr_attempted_pages", "ocr_recovered_pages",
+    "ocr_empty_pages", "ocr_failed_pages", "ocr_omitted_pages",
+)
+_OCR_REASONS = {
+    "ocr_omissions": {"page-limit", "time-limit", "invalid-page-dimensions", "pixel-limit", "local-artifact-unavailable"},
+    "ocr_failures": {"render-format", "render-error", "time-limit", "engine-error", "output-limit", "invalid-output"},
+}
+
+
+def _ocr_pdf_coverage(meta: dict) -> dict | None:
+    count = meta.get("page_count")
+    if type(count) is not int or not 1 <= count <= MAX_PDF_PAGES or type(meta.get("ocr_performed")) is not bool:
+        return None
+    groups: dict[str, set[int]] = {}
+    for key in _OCR_STATUS_FIELDS:
+        pages = meta.get(key)
+        if (
+            not isinstance(pages, list) or len(pages) > count
+            or any(type(page) is not int or not 1 <= page <= count for page in pages)
+            or len(set(pages)) != len(pages)
+        ):
+            return None
+        groups[key] = set(pages)
+    native, residual, attempted, recovered, empty, failed, omitted = (groups[key] for key in _OCR_STATUS_FIELDS)
+    if (
+        attempted != recovered | empty | failed or native != attempted | omitted
+        or residual != native - recovered
+        or len(native) != sum(map(len, (recovered, empty, failed, omitted)))
+        or meta["ocr_performed"] != bool(attempted)
+    ):
+        return None
+    result = {"method": "pdf-selective-ocr", "page_count": count, "ocr_performed": bool(attempted)}
+    result.update({key: sorted(pages) for key, pages in groups.items()})
+    for key, allowed in _OCR_REASONS.items():
+        reasons = meta.get(key)
+        if not isinstance(reasons, dict) or not set(reasons) <= allowed:
+            return None
+        target = omitted if key == "ocr_omissions" else failed
+        seen: set[int] = set()
+        normalized = {}
+        for label, pages in reasons.items():
+            if (
+                not isinstance(pages, list) or not pages or len(pages) > count
+                or any(type(page) is not int or page not in target for page in pages)
+                or len(set(pages)) != len(pages) or seen.intersection(pages)
+            ):
+                return None
+            seen.update(pages)
+            normalized[label] = sorted(pages)
+        if seen != target:
+            return None
+        result[key] = normalized
+    return result
 
 
 def _office_coverage(method: str, meta: dict) -> dict | None:
@@ -92,6 +148,8 @@ def _native_extraction(doc: Document) -> dict | None:
     """Publish only bounded, parser-observed native extraction coverage."""
     meta = doc.metadata
     if meta.get("format") == "pdf":
+        if "native_textless_pages" in meta:
+            return _ocr_pdf_coverage(meta)
         return _native_pdf_coverage(
             meta.get("page_count"), meta.get("textless_pages"), meta.get("ocr_performed"),
         )
@@ -125,6 +183,8 @@ def known_partial_extraction(root: Path) -> tuple[int | None, int | None]:
                 normalized = _native_pdf_coverage(
                     extraction.get("page_count"), extraction.get("textless_pages"), extraction.get("ocr_performed"),
                 )
+            elif method == "pdf-selective-ocr":
+                normalized = _ocr_pdf_coverage(extraction)
             elif method in ("docx-native", "pptx-native"):
                 normalized = _office_coverage(method, extraction)
             else:
@@ -249,6 +309,8 @@ class IngestStats:
     errors: list[str] = field(default_factory=list)
     partial_sources: int = 0
     textless_pdf_pages: int = 0
+    ocr_attempted_pdf_pages: int = 0
+    ocr_recovered_pdf_pages: int = 0
     warnings: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
@@ -271,6 +333,8 @@ class IngestStats:
         if self.partial_sources:
             parts.append(f"partial_sources={self.partial_sources} textless_pdf_pages={self.textless_pdf_pages}")
             parts.extend(self.warnings)
+        if self.ocr_attempted_pdf_pages:
+            parts.append(f"ocr_attempted_pdf_pages={self.ocr_attempted_pdf_pages} ocr_recovered_pdf_pages={self.ocr_recovered_pdf_pages}")
         return " ".join(parts)
 
 
@@ -351,6 +415,8 @@ class IngestionPipeline:
             "enrich": enrich,
             "graph": with_graph,
         }
+        if self.cfg.index.lexical_profile != LEGACY_PROFILE:
+            config["lexical_profile"] = self.cfg.index.lexical_profile
         if enrich or with_graph:
             llm = self._require_llm()
             config["llm"] = {
@@ -400,6 +466,8 @@ class IngestionPipeline:
         *,
         parse_failures: list[tuple[Path, str]] | None = None,
     ) -> IngestStats:
+        # Refuse incompatible existing lexical schemas before any corpus mutation.
+        self.lexical.validate_profile()
         parse_failures = parse_failures or []
         stats = IngestStats(
             files_seen=len(docs) + len(parse_failures),
@@ -430,10 +498,18 @@ class IngestionPipeline:
         pending: list[tuple[Document, dict, set[str]]] = []
         for doc in by_id.values():
             extraction = _native_extraction(doc)
+            if extraction and extraction["method"] == "pdf-selective-ocr":
+                stats.ocr_attempted_pdf_pages += len(extraction["ocr_attempted_pages"])
+                stats.ocr_recovered_pdf_pages += len(extraction["ocr_recovered_pages"])
             if extraction and _partial_extraction(extraction):
                 stats.partial_sources += 1
                 stats.textless_pdf_pages += len(extraction.get("textless_pages", []))
-                warning = _PARTIAL_PDF_WARNING if extraction["method"] == "pdf-native" else _PARTIAL_OFFICE_WARNING
+                if extraction["method"] == "pdf-native":
+                    warning = _PARTIAL_PDF_WARNING
+                elif extraction["method"] == "pdf-selective-ocr":
+                    warning = "Some PDF pages have no usable text after selective local OCR; empty or omitted output is not proof of a blank source."
+                else:
+                    warning = _PARTIAL_OFFICE_WARNING
                 if warning not in stats.warnings:
                     stats.warnings.append(warning)
             content_hash = _document_content_hash(doc)
@@ -568,7 +644,23 @@ class IngestionPipeline:
                     for c in chunks:
                         candidate = _locator_meta(c.metadata.get("locator"))
                         metadata[c.id] = candidate if candidate in allowed_locations else "{}"
-                    vectors = self.embeddings.embed([c.embed_text for c in chunks]) if chunks else None
+                    vectors = None
+                    if chunks:
+                        texts = [c.embed_text for c in chunks]
+                        if self.cfg.embedding.reuse_enabled:
+                            from .embedding_reuse import EmbeddingReuseCache
+
+                            reuse = EmbeddingReuseCache(
+                                self.cfg.resolved_root(),
+                                max_entries=self.cfg.embedding.reuse_max_entries,
+                                max_bytes=self.cfg.embedding.reuse_max_bytes,
+                            )
+                            vectors = reuse.embed(
+                                self.embeddings, texts, profile=vector_profile,
+                                expected_dim=self.vector.get_meta().get("dim"),
+                            )
+                        else:
+                            vectors = self.embeddings.embed(texts)
                     if vectors is not None:
                         vectors = self.vector.validate_batch(len(chunks), vectors)
                     extractions = None
@@ -678,7 +770,11 @@ class IngestionPipeline:
         failures = []
         for path in files:
             try:
-                docs.append(parse_file(path, offline=True) if self.cfg.runtime.offline else parse_file(path))
+                options = self.cfg.ocr.options()
+                if options is not None:
+                    docs.append(parse_file(path, offline=self.cfg.runtime.offline, ocr_options=options))
+                else:
+                    docs.append(parse_file(path, offline=True) if self.cfg.runtime.offline else parse_file(path))
             except Exception as e:
                 log.warning("parse failed %s: %s", path, e)
                 failures.append((path, f"{path}: {e}"))

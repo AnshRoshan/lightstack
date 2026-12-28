@@ -147,13 +147,21 @@ def rerank_or_original(
         return items
 
 
-def make_reranker(provider: str, model: str, *, offline: bool = False) -> Reranker:
+def make_reranker(
+    provider: str, model: str, *, offline: bool = False, max_candidates: int | None = None,
+) -> Reranker:
     if provider in ("none", "noop"):
         return NoopReranker()
     if provider == "cross-encoder":
-        return CrossEncoderReranker(model, offline=offline)
-    if provider == "cohere":
+        reranker: Reranker = CrossEncoderReranker(model, offline=offline)
+    elif provider == "cohere":
         if offline:
             raise ProviderError("offline runtime requires local or disabled reranking")
-        return CohereReranker(model or "rerank-v3.5")
-    raise ValueError(f"unknown reranker provider: {provider}")
+        reranker = CohereReranker(model or "rerank-v3.5")
+    else:
+        raise ValueError(f"unknown reranker provider: {provider}")
+    if max_candidates is not None:
+        from .rerank_budget import BudgetedReranker
+
+        return BudgetedReranker(reranker, max_candidates)
+    return reranker

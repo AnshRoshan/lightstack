@@ -47,6 +47,7 @@ def _vector_row(row):
 def _ram_lexical():
     # Real Tantivy schema, writer and reader; avoids a tempdir only for the lexical engine.
     store = object.__new__(LexicalStore)
+    store._profile = "legacy-v1"
     store._index = tantivy.Index(store._schema())
     return store
 

@@ -6,10 +6,14 @@ import csv
 import os
 import zipfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..errors import LightStackError
 from ..types import Document, DocumentSegment
 from ..utils import get_logger, new_doc_id, read_text_safe
+
+if TYPE_CHECKING:
+    from .pdf_ocr import OcrOptions
 
 log = get_logger("lightstack.parse")
 
@@ -229,14 +233,36 @@ def _parse_xlsx(path: Path) -> Document:
 MAX_PDF_PAGES = 2000
 
 
-def _parse_pdf(path: Path) -> Document:
+class PdfOcrCoverageError(ParseError):
+    """No usable page text after an explicitly enabled, local OCR pass."""
+
+    def __init__(self, path: Path, metadata: dict):
+        self.metadata = metadata
+        super().__init__(
+            f"no usable PDF text found in {path.name}; local OCR recovery outcomes: "
+            f"attempted={len(metadata['ocr_attempted_pages'])}, "
+            f"recovered={len(metadata['ocr_recovered_pages'])}, "
+            f"empty={len(metadata['ocr_empty_pages'])}, "
+            f"failed={len(metadata['ocr_failed_pages'])}, "
+            f"omitted={len(metadata['ocr_omitted_pages'])}; "
+            "empty OCR output is not proof of an empty source"
+        )
+
+
+def _parse_pdf(path: Path, *, ocr_options: OcrOptions | None = None) -> Document:
     try:
         from pypdfium2 import PdfDocument
     except ImportError as e:
         raise ParseError("PDF text extraction requires the lock-pinned pypdfium2 reader") from e
 
+    ocr = None
+    if ocr_options is not None:
+        from .pdf_ocr import SelectivePdfOcr
+
+        ocr = SelectivePdfOcr(ocr_options)
     segments: list[DocumentSegment] = []
     textless: list[int] = []
+    native_textless: list[int] = []
     chars = 0
     try:
         pdf = PdfDocument(path)
@@ -257,6 +283,13 @@ def _parse_pdf(path: Path) -> Document:
                         text = textpage.get_text_bounded(errors="strict")
                     finally:
                         textpage.close()
+                    if not text.strip():
+                        native_textless.append(index + 1)
+                        if ocr is not None:
+                            result = ocr.recover(page, index + 1)
+                            # OCR always retains the observed physical page,
+                            # not inferred text coordinates or page numbers.
+                            text = result.text if result.status == "recovered" else ""
                 finally:
                     page.close()
                 if not text.strip():
@@ -272,22 +305,30 @@ def _parse_pdf(path: Path) -> Document:
         raise
     except Exception as e:
         raise ParseError(f"could not read native PDF text from {path.name}") from e
+    metadata = {
+        "page_count": page_count,
+        "textless_pages": textless,  # residual pages with no usable text
+        "ocr_performed": False,
+    }
+    if ocr is not None:
+        metadata.update(ocr.coverage())
+        metadata["native_textless_pages"] = native_textless
     if not segments:
+        if ocr is not None:
+            raise PdfOcrCoverageError(path, metadata)
         raise ParseError(f"no native PDF text found in {path.name}; OCR was not performed")
     return _make(
         path,
         "\n".join(segment.text for segment in segments),
         "pdf",
         segments=segments,
-        metadata={
-            "page_count": page_count,
-            "textless_pages": textless,
-            "ocr_performed": False,
-        },
+        metadata=metadata,
     )
 
 
-def parse_file(path: str | Path, *, offline: bool = False) -> Document:
+def parse_file(
+    path: str | Path, *, offline: bool = False, ocr_options: OcrOptions | None = None,
+) -> Document:
     p = Path(path)
     try:
         if p.is_symlink() or not p.is_file():
@@ -319,7 +360,7 @@ def parse_file(path: str | Path, *, offline: bool = False) -> Document:
     if ext == ".xlsx":
         return _parse_xlsx(p)
     if ext == ".pdf":
-        return _parse_pdf(p)
+        return _parse_pdf(p, ocr_options=ocr_options)
     if ext in CODE_EXTS:
         return _parse_code(p)
     return _make(p, read_text_safe(p), ext.lstrip(".") or "txt")
