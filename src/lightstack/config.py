@@ -79,6 +79,7 @@ class AgentConfig(BaseModel):
     batch_probe_embeddings: bool = False  # one bounded embedding call for decomposed probes
     requirement_ledger: bool = False  # exact per-probe retained evidence, not entailment
     hierarchical_context: bool = False  # direct indexed supplements; requires a configured prompt budget
+    author_linked_context: bool = False  # certified local Markdown one-hop supplements
     query_expansion: bool = False  # additive variants returned by the existing auto classifier
 
 
@@ -95,6 +96,7 @@ class IndexConfig(BaseModel):
     root: str = ".lightstack"
     lexical_profile: Literal["legacy-v1", "unicode-nfc-v1", "unicode-table-v1"] = "legacy-v1"
     capture_source_receipts: bool = False  # opt-in verified native source byte snapshot
+    capture_cross_references: bool = False  # narrow complete raw Markdown certificates; requires source receipts
 
 
 class GenerationConfig(BaseModel):
@@ -111,6 +113,7 @@ class ServerConfig(BaseModel):
     cors_origins: list[str] = Field(default_factory=list, max_length=16)
     max_request_bytes: int = Field(default=256 * 1024, ge=1024, le=1024 * 1024)
     uploads_enabled: bool = False
+    source_inventory_enabled: bool = False  # authenticated display-only manifest inventory
     upload_max_file_bytes: int = Field(default=50 * 1024 * 1024, ge=1, le=50 * 1024 * 1024)
     upload_max_total_bytes: int = Field(default=256 * 1024 * 1024, ge=1, le=512 * 1024 * 1024)
     upload_max_files: int = Field(default=64, ge=1, le=64)

@@ -112,3 +112,69 @@ def test_fresh_empty_query_reads_do_not_create_native_artifacts(app_config):
     assert service.lexical.count() == 0
     service._publication_guard.require()
     assert not (service.root / "lexical").exists()
+
+
+def test_failed_native_reset_preserves_journal_and_dirty_marker(app_config, tmp_path, monkeypatch):
+    import shutil
+
+    from conftest import FakeEmbeddings, FakeLLM
+
+    service = LightStack(app_config)
+    service._embeddings = FakeEmbeddings()
+    service._llm = FakeLLM([])
+    source = tmp_path / "source.md"
+    source.write_text("Fictional indexed evidence.")
+    assert service.ingest([source], with_graph=False).indexed == 1
+    manifest = service.root / "manifest.jsonl"
+    before = manifest.read_bytes()
+    original = shutil.rmtree
+
+    def fail_vector(path, *args, **kwargs):
+        if str(path) == str(service.root / "vector"):
+            raise PermissionError("fixture lock")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", fail_vector)
+    with pytest.raises(LightStackError, match="vector reset"):
+        service.reset()
+    assert manifest.read_bytes() == before
+    assert (service.root / "cache-revision").read_text().startswith("dirty:")
+    events = list(service.stream_query("fictional", mode="vector"))
+    assert events[-1]["error_code"] == "corpus_recovery_required"
+    assert not service.llm.calls
+    monkeypatch.setattr(shutil, "rmtree", original)
+    service.reset()
+    assert not manifest.exists()
+    assert (service.root / "cache-revision").read_text().startswith("ready:")
+
+
+def test_overflowed_json_number_is_not_a_valid_manifest(tmp_path):
+    (tmp_path / "cache-revision").write_text(READY)
+    (tmp_path / "manifest.jsonl").write_text('{"path":"a","doc_id":"a","chunks":1,"other":1e9999}')
+    with pytest.raises(CorpusRecoveryRequired):
+        CorpusPublicationGuard(tmp_path).require()
+
+
+def test_asgi_recovery_error_is_actionable_and_mutation_refused(app_config, tmp_path):
+    from fastapi.testclient import TestClient
+
+    from lightstack.web.app import create_app
+
+    service = LightStack(app_config)
+    service._embeddings = Mock()
+    service._llm = Mock()
+    mark_corpus_revision(service.root, ready=False)
+    source = tmp_path / "fictional.md"
+    source.write_text("not indexed")
+    with TestClient(create_app(service), base_url="http://localhost", client=("127.0.0.1", 50000)) as http:
+        query = http.post("/api/query", json={"question": "query", "mode": "lexical"})
+        assert query.status_code == 200
+        assert '"code": "corpus_recovery_required"' in query.text
+        assert '"error_code": "corpus_recovery_required"' in query.text
+        assert "read-only recovery plan" in query.text
+        assert "no-store" == query.headers["cache-control"]
+        index = http.post("/api/index", json={"paths": [str(source)], "graph": False})
+        assert index.status_code == 409
+        assert "read-only recovery plan" in index.text
+        assert str(source) not in index.text
+        assert not service._embeddings.mock_calls and not service._llm.mock_calls

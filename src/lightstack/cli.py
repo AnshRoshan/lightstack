@@ -95,6 +95,7 @@ def query(
     top_k: int = typer.Option(None, help="Override top_k"),
     stream: bool = typer.Option(True, "--stream/--no-stream"),
     no_cache: bool = typer.Option(False, "--no-cache", help="Bypass the semantic response cache"),
+    receipt: bool = typer.Option(False, "--receipt", help="Retain a redacted local aggregate receipt for this turn only"),
     session: str = typer.Option(None, "--session", "-s", help="Session id: enables follow-up memory ('it', 'that' resolve)"),
     show_citations: bool = typer.Option(True, "--citations/--no-citations"),
     config: Optional[Path] = typer.Option(None, "--config", "-c", hidden=True),
@@ -102,16 +103,17 @@ def query(
     """Ask a question through the selected pipeline."""
     svc = _service(config)
     q = " ".join(question)
+    receipt_options = {"record_receipt": True} if receipt else {}
 
     if not stream:
-        answer = svc.query(q, mode=mode, top_k=top_k, session_id=session, use_cache=not no_cache)
+        answer = svc.query(q, mode=mode, top_k=top_k, session_id=session, use_cache=not no_cache, **receipt_options)
         console.print(answer.text)
         if show_citations and answer.citations:
             _print_citations(answer.citations)
         return
 
     citations = []
-    for event in svc.stream_query(q, mode=mode, top_k=top_k, use_cache=not no_cache, session_id=session):
+    for event in svc.stream_query(q, mode=mode, top_k=top_k, use_cache=not no_cache, session_id=session, **receipt_options):
         etype = event["type"]
         if etype == "start":
             cached_note = " [yellow](cached)[/yellow]" if event.get("cached") else ""
@@ -380,6 +382,28 @@ def source_reconcile_command(
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from None
     typer.echo(json.dumps(report.report(), ensure_ascii=True, indent=2))
+
+
+@app.command("receipts")
+def receipts_command(
+    root: Path | None = typer.Option(None, "--root", help="Explicit local index directory"),
+    limit: int = typer.Option(64, "--limit", min=1, max=128),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Read bounded redacted operational receipts only (not raw traces)."""
+    from .config import load_config
+    from .operational_receipts import ReceiptError, ReceiptStore
+
+    try:
+        directory = root if root is not None else load_config(_effective_config(config)).resolved_root()
+        records = ReceiptStore(directory, enabled=True, keep=limit).read()
+    except ReceiptError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    except Exception:
+        typer.echo("local operational receipts unavailable", err=True)
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps({"receipts": records}, ensure_ascii=True, indent=2))
 
 
 @app.command()

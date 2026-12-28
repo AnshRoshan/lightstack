@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from unittest.mock import Mock
 
 from lightstack.cache import mark_corpus_revision
@@ -78,6 +79,25 @@ def test_unstable_diagnostic_requires_repeat_not_rebuild(monkeypatch, tmp_path):
     plan = plan_index_recovery(tmp_path, writers_stopped=True)
     assert [a["code"] for a in plan["actions"]] == ["preserve_original", "repeat_quiescent_inspection"]
     assert not list(tmp_path.iterdir())
+
+
+def test_recovery_plan_cli_is_read_only_and_requires_writer_confirmation(app_config):
+    from typer.testing import CliRunner
+
+    from lightstack.cli import app
+
+    root = _live_index(app_config)
+    mark_corpus_revision(root, ready=False)
+    before = _snapshot(root)
+    cli = CliRunner()
+    unconfirmed = cli.invoke(app, ["index-recovery-plan", "--root", str(root)])
+    assert unconfirmed.exit_code == 0
+    assert json.loads(unconfirmed.output)["actions"][0]["code"] == "stop_writers"
+    confirmed = cli.invoke(app, ["index-recovery-plan", "--root", str(root), "--writers-stopped"])
+    assert confirmed.exit_code == 0
+    plan = json.loads(confirmed.output)
+    assert plan["status"] == "recovery_required" and not plan["automatic_repair"]
+    assert _snapshot(root) == before
 
 
 def test_cli_recovery_plan_does_not_create_missing_root(tmp_path):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
@@ -67,6 +68,13 @@ def _reject_constant(_value):
     raise CorpusRecoveryRequired()
 
 
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise CorpusRecoveryRequired()
+    return number
+
+
 def _check_manifest(value: bytes) -> int:
     lines = value.splitlines()
     if len(lines) > _MAX_MANIFEST_ROWS:
@@ -76,7 +84,7 @@ def _check_manifest(value: bytes) -> int:
     for line in lines:
         if not line.strip():
             continue
-        row = json.loads(line, object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
+        row = json.loads(line, object_pairs_hook=_unique_fields, parse_constant=_reject_constant, parse_float=_finite_float)
         if not isinstance(row, dict):
             raise CorpusRecoveryRequired()
         source, identity, chunks = row.get("path"), row.get("doc_id"), row.get("chunks")

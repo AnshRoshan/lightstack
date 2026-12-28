@@ -267,4 +267,12 @@ class VectorStore:
         self._table = None
         import shutil
 
-        shutil.rmtree(self.dir, ignore_errors=True)
+        if self.dir.is_symlink():
+            raise StoreError("vector reset refused an unexpected symbolic link")
+        if self.dir.exists():
+            try:
+                shutil.rmtree(self.dir)
+            except OSError as exc:
+                raise StoreError("vector reset could not remove all native artifacts") from exc
+        if self.dir.exists() or self.dir.is_symlink():
+            raise StoreError("vector reset did not remove the native directory")
