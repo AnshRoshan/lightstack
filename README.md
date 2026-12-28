@@ -75,9 +75,10 @@ Core does not install PyTorch, CUDA wheels, sentence-transformers or Docling. Ad
 | Extra | Adds |
 |---|---|
 | `local` | in-process sentence-transformer embeddings and cross-encoder reranking |
-| `documents` | optional Docling conversion for Word, PowerPoint and supported image files; does not enable OCR for native PDFs |
+| `office` | lightweight native Word and PowerPoint body-text extraction (no Torch/CUDA) |
+| `documents` | optional Docling image conversion; does not enable OCR for native PDFs |
 | `neo4j` | driver for the optional Neo4j graph backend; SQLite is built in |
-| `all` | all three runtime extras (not developer tools) |
+| `all` | all four runtime extras (not developer tools) |
 
 For example, `uv sync --locked --extra local --extra documents` selects both model and document runtimes. Include every desired extra when re-syncing; `uv sync` otherwise removes unselected extras. The `local` and `documents` extras can still pull large PyTorch/CUDA dependencies on Linux; model and parser resources are separate from installation.
 
@@ -91,6 +92,8 @@ For **core-only local operation**, point both model clients at your local Ollama
 
 ```yaml
 mode: local
+runtime:
+  offline: true
 embedding:
   provider: openai-compatible
   base_url: http://127.0.0.1:11434/v1
@@ -140,22 +143,38 @@ lightstack db analytics "sqlite:///D:/data/analytics.db"
 
 ## Document provenance and comparison
 
-Native PDF page text, complete bounded UTF-8 CSV records (header included in record numbering), and cached XLSX cell ranges preserve one-based physical or logical source coordinates through lexical/vector/graph retrieval, citations, Studio and golden evaluation. Legacy sources explicitly remain file-level only. The local comparison command reads two explicit bounded UTF-8 regular files, returns exact hashes and line ranges, and does not invoke a model or index. It is not a version archive.
+Native PDF page text, complete bounded UTF-8 CSV records (header included in record numbering), native Word heading sections, PowerPoint slides, and cached XLSX cell ranges preserve one-based physical or logical source coordinates through lexical/vector/graph retrieval, citations, Studio and golden evaluation. Legacy sources explicitly remain file-level only. The local comparison command reads two explicit bounded UTF-8 regular files, returns exact hashes and line ranges, and does not invoke a model or index. It is not a version archive.
+
+Install the Office extra with `uv sync --locked --extra office`. Word uses observed unique logical heading paths, never invented page numbers; preambles and ambiguous headings stay file-level. PowerPoint uses physical presentation order, not slide filenames. Body text and native tables are supported; drawings, dynamic fields, notes, revisions and other detected unsupported content are flagged as partial. Shape order is not a guarantee of visual reading order. No Office OCR is performed.
+
+The local table arithmetic command reads an explicit CSV/XLSX file and returns exact decimal or rational results, source identity and participating locations, without a model or database:
+
+```powershell
+lightstack table-stat ./sales.xlsx --sheet Sales --range A1:D20 --column Revenue --operation SUM
+```
+
+Operations: COUNT, SUM, MIN, MAX, AVG. Blank cells are not zero. Formula cells (even cached), ambiguous/unsafe numeric values and incompatible declared units are rejected. Unit assertions apply only to the selected rectangle; no currency conversion is performed. This is a CLI capability, not an automatic agent tool.
+
+The Studio citation inspector retains an answer-scoped, immutable indexed excerpt (128 turns / 2 MiB / 30 min per process) for eligible queries. Historical [S1] references are bound to their original answer; changed committed corpora, expiration or reset make inspection unavailable. Original files are not reopened or checked for external edits. No arbitrary path reads, model calls or persistent evidence-snapshot storage are involved.
+
+For local index diagnosis, run `lightstack index-doctor --root .lightstack` while writers are stopped. It checks bounded manifest, marker and existing index identities/counts, reports healthy/dirty/unknown, and makes no repairs or source/model calls. Healthy means these structural checks passed; it does not verify graph rows, source freshness, vector values or concurrent writers.
 
 ## Run the tests
 
 ```powershell
-uv sync --locked --extra dev
-uv run --no-sync pytest tests/ -q     # hermetic suite; no model or document extras needed
+uv sync --locked --extra dev --extra office
+uv run --no-sync pytest tests/ -q     # core and native Office tests; no model downloads
 ```
 
 Covers: chunker, parsers, crawler extraction, lexical store, vector store, graph store round-trips, entity extraction + caching, communities, graph search, agent loop (tool calls, streaming, step budget, error surfacing), tool executor + citation registry, evidence grader, query decomposition, semantic cache (hit/miss/uncertainty/mode-scoping), config resolution, enricher caching, full ingestion pipeline (index → skip unchanged → re-index on change → reset), web API (status, SSE query stream, indexing endpoint, UI serving).
 
 ## Offline operation and local Studio
 
-Local mode uses local embeddings and an Ollama model. Pre-provision the model weights, OCR/parser resources and optional tokenizer vocabulary yourself before going offline; document conversion or local model libraries can otherwise require initial setup. LightStack does not automatically fetch the tiktoken vocabulary: if the exact local cl100k_base vocabulary is absent or invalid, token budgeting uses a conservative UTF-8 byte upper bound. Set `LIGHTSTACK_TOKENIZER_FILE` to an existing correct local vocabulary file if you want exact cl100k token counts. Changing tokenizer or embedding profiles can require re-indexing. Cloud/hybrid modes, explicit website crawl, or a remote database can make authorized network requests; they are not offline operation. Never expose a tokenless service behind a proxy that rewrites the peer or Host to loopback.
+Local mode uses local embeddings and an Ollama model. Explicit `runtime.offline: true` requires `mode: local`: model endpoints must be explicit loopback URLs, configured local models must be pre-provisioned trusted directories with configuration, tokenizer and safetensors artifacts, and cloud providers, remote databases/graph, web crawling, agent URL fetch and Docling conversion are refused. Use `lightstack runtime-doctor` to inspect configured static readiness without loading models or probing endpoints. Model endpoint readiness and model execution are not proven by static artifact checks. This application policy is not an operating-system network firewall; run a trusted local model server. Native Office is available with the optional lightweight extra. Pre-provision resources before disconnecting. LightStack does not automatically fetch the tiktoken vocabulary: if the exact local cl100k_base vocabulary is absent or invalid, token budgeting uses a conservative UTF-8 byte upper bound. Set `LIGHTSTACK_TOKENIZER_FILE` to an existing correct local vocabulary file if you want exact cl100k token counts. Changing tokenizer or embedding profiles can require re-indexing. Outside strict offline policy, cloud/hybrid modes, explicit website crawl, or a remote database can make authorized network requests; they are not offline operation. Never expose a tokenless service behind a proxy that rewrites the peer or Host to loopback.
 
-Local queries return a terminal answer and checked citation references; unqualified model drafts, raw tool arguments and raw results are not streamed as progress. Verification may withhold an answer when claims have insufficient evidence. Confidence is a heuristic, not a probability or a correctness guarantee. Native text PDFs preserve physical page numbers, CSV indexes complete bounded logical records, and XLSX uses cached cell values with exact sheet/row/cell ranges. Textless PDF pages are reported explicitly; OCR, layout-aware parsing and real-world extraction accuracy still need qualification. No page or coordinate is guessed from a filename or snippet.
+Local queries return a terminal answer and checked citation references; unqualified model drafts, raw tool arguments and raw results are not streamed as progress. Verification may withhold an answer when claims have insufficient evidence. Confidence is a heuristic, not a probability or a correctness guarantee. Native text PDFs preserve physical page numbers, CSV indexes complete bounded logical records, and XLSX uses cached cell values with exact sheet/row/cell ranges. Word and PowerPoint use observed section and slide locators, with known extraction gaps shown. Textless PDF pages are reported explicitly; OCR, layout-aware parsing and real-world extraction accuracy still need qualification. No page or coordinate is guessed from a filename or snippet.
+
+Optional `llm.context_window_tokens` estimates a total request budget for main agent and direct synthesis calls, including the configured `llm.max_tokens` completion reserve and serialized tool schemas. Complete evidence rows and history turns are withheld before sending oversized requests; insufficient mandatory context produces a typed error. The estimate is conservative but not an authoritative provider tokenizer/template measurement. Auxiliary calls require separate qualification.
 
 ## Deploy with Docker (local only by default)
 

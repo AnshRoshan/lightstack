@@ -206,6 +206,41 @@ def status(config: Path | None = typer.Option(None, "--config", "-c", hidden=Tru
     console.print(table)
 
 
+@app.command("runtime-doctor")
+def runtime_doctor_command(
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Inspect configured local runtime artifacts without loading models or contacting endpoints."""
+    from .config import load_config
+    from .errors import LightStackError
+    from .runtime_policy import inspect_runtime
+
+    try:
+        report = inspect_runtime(load_config(_effective_config(config)))
+    except LightStackError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from None
+    typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
+    if any(check["status"] == "missing" for check in report["checks"].values()):
+        raise typer.Exit(1)
+
+
+@app.command("index-doctor")
+def index_doctor_command(
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+    root: Path | None = typer.Option(None, "--root", help="Inspect this explicit local index directory"),
+):
+    """Read-only bounded local index inspection (no repair or providers)."""
+    from .config import load_config
+    from .index_doctor import inspect_index
+
+    directory = root if root is not None else load_config(_effective_config(config)).resolved_root()
+    report = inspect_index(directory)
+    typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
+    if report["status"] != "healthy":
+        raise typer.Exit(1)
+
+
 @app.command()
 def reset(
     yes: bool = typer.Option(False, "--yes", "-y", prompt=False),
@@ -236,6 +271,25 @@ def db_register(
     target = cfg_path or "lightstack.yaml"
     save_config(cfg, target)
     console.print(f"[green]registered {name} → {url} in {target}[/green]")
+
+
+@app.command("table-stat")
+def table_stat_command(
+    file: Path = typer.Argument(..., help="Explicit local CSV or XLSX file"),
+    column: str = typer.Option(..., "--column", help="Exact column header"),
+    operation: str = typer.Option(..., "--operation", help="COUNT | SUM | MIN | MAX | AVG"),
+    sheet: str | None = typer.Option(None, "--sheet", help="Exact worksheet (XLSX only)"),
+    cell_range: str | None = typer.Option(None, "--range", help="Rectangle including header, e.g. A1:D20"),
+):
+    """Return deterministic local table arithmetic as exact JSON."""
+    from .tables import TableError, table_stat
+
+    try:
+        result = table_stat(file, column=column, operation=operation, sheet=sheet, cell_range=cell_range)
+    except TableError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from None
+    typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
 
 
 @app.command("compare")

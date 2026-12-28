@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from ..citation_inspection import CitationStale
 from ..config import ServerConfig
 from ..service import ALL_MODES, LightStack, ServiceBusy
 from ..utils import get_logger
@@ -36,6 +37,7 @@ class QueryRequest(BaseModel):
     top_k: int | None = Field(default=None, ge=1, le=100)
     use_cache: bool = True
     session_id: str | None = Field(default=None, max_length=128)
+    inspect_citations: bool = False
 
 
 IndexPath = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
@@ -252,6 +254,7 @@ def create_app(service: LightStack | None = None) -> FastAPI:
             events = svc.stream_query(
                 req.question, mode=req.mode, top_k=req.top_k,
                 use_cache=req.use_cache, session_id=req.session_id,
+                inspect_citations=req.inspect_citations,
             )
             try:
                 for event in events:
@@ -277,6 +280,18 @@ def create_app(service: LightStack | None = None) -> FastAPI:
             media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
+
+    @app.get("/api/citations/{scope}/{ref}")
+    def citation(scope: str, ref: str) -> dict[str, Any]:
+        try:
+            result = svc.inspect_citation(scope, ref)
+        except ServiceBusy as e:
+            raise HTTPException(409, _BUSY_ERROR) from e
+        except CitationStale as e:
+            raise HTTPException(410, "The indexed corpus changed; this excerpt is stale.") from e
+        if result is None:
+            raise HTTPException(404, "This citation excerpt is unavailable or expired.")
+        return {"scope": scope, "kind": "recorded_excerpt", "citation": result}
 
     static_dir = Path(__file__).parent / "static"
     app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="ui")

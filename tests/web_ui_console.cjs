@@ -14,10 +14,11 @@ class Node {
  replaceChildren(...ns){this.children=ns}
  addEventListener(name,fn){this.listeners[name]=fn}
  setAttribute(){}
+ focus(){this.focused=true}
  insertAdjacentHTML(_,s){this._html+=s}
  querySelector(s){if(s==='.bubble'){if(!this.bubble){this.bubble=new Node('bubble');bubbles.push(this.bubble)}return this.bubble} if(s==='.trace:last-of-type')return this.children.filter(x=>x.className==='trace').at(-1)||null;return null}
 }
-const map={};const bubbles=[];for(const s of ['#messages','#srcList','#mode','#status','#sysInfo','#modeDesc','#ask','#q','#send','#btnIndex','#idxLog','#idxPaths','#idxRecursive','#idxEnrich','#idxGraph','#btnCrawl','#crawlLog','#crawlUrl','#crawlDepth','#crawlMax'])map[s]=new Node(s);
+const map={};const bubbles=[];for(const s of ['#messages','#srcList','#mode','#status','#sysInfo','#modeDesc','#ask','#q','#send','#btnIndex','#idxLog','#idxPaths','#idxRecursive','#idxEnrich','#idxGraph','#btnCrawl','#crawlLog','#crawlUrl','#crawlDepth','#crawlMax','#citationInspector','#citationHeading','#citationDetail','#citationBack'])map[s]=new Node(s);
 const document={querySelector:s=>map[s]||new Node(s),querySelectorAll:()=>[],createElement:()=>new Node(),createTextNode:s=>{const n=new Node('text');n.textContent=s;return n},getElementById:()=>null};
 const storage=new Map();const localStorage={getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)};
 const context={document,localStorage,crypto:{randomUUID:()=> 'session'},fetch:(...a)=>{calls.push(a);return fetchImpl(...a)},prompt:s=>{prompts.push(s);return 'TEST-TOKEN'},TextDecoder,JSON,Number,String,Array,Object,Error,console};context.globalThis=context;
@@ -52,6 +53,54 @@ const response=(status,contentType='application/json',body='')=>({status,ok:stat
    assert.equal(node.textContent,locRows[i][1]);
    assert.equal(node.setHTML,0);
  }
+
+ const oldScope='a'.repeat(32), newScope='b'.repeat(32);
+ const citations=(scope)=> [{ref_id:'S1',title:scope,source:'src',snippet:'<img src=x onerror=alert(1)>',locator:{kind:'page',page:2}}];
+ for(const scope of [oldScope,newScope]){
+   fetchImpl=async(path,opts)=>{assert.equal(path,'/api/query');assert.equal(JSON.parse(opts.body).inspect_citations,true);return response(200,'text/event-stream',event({type:'done',answer:'Evidence [S1] not [S99]. <script>unsafe</script>',citation_scope:scope,citations:citations(scope)}))};
+   await context.api.ask('q');
+ }
+ const older=bubbles.at(-3).children[1], newer=bubbles.at(-1).children[1];
+ assert.equal(older.type,'button'); assert.equal(bubbles.at(-3).setHTML,0);
+ assert.ok(bubbles.at(-3).children[2].textContent.includes('[S99]'));
+ fetchImpl=async(path,opts)=>{assert.equal(path,'/api/citations/'+oldScope+'/S1');assert.equal(opts.headers.Authorization,'Bearer TEST-TOKEN');return response(200,'application/json',JSON.stringify({scope:oldScope,kind:'recorded_excerpt',citation:citations(oldScope)[0]}))};
+ await older.listeners.click();
+ assert.equal(map['#citationHeading'].focused,true);
+ assert.ok(map['#citationDetail'].textContent.includes(oldScope));
+ assert.ok(map['#citationDetail'].textContent.includes('<img src=x onerror=alert(1)>'));
+ assert.equal(map['#citationDetail'].setHTML,0);
+ map['#citationBack'].listeners.click();
+ assert.ok(older.focused);
+ fetchImpl=async(path)=>{assert.equal(path,'/api/citations/'+newScope+'/S1');return response(410)};
+ await newer.listeners.click();
+ assert.ok(map['#citationDetail'].textContent.includes('stale'));
+ let releaseOlder;
+ fetchImpl=async(path)=>{
+   if(path.includes(oldScope)) return new Promise(resolve=>{releaseOlder=resolve});
+   return response(200,'application/json',JSON.stringify({scope:newScope,kind:'recorded_excerpt',citation:citations(newScope)[0]}));
+ };
+ const pendingOlder=older.listeners.click();
+ await newer.listeners.click();
+ releaseOlder(response(200,'application/json',JSON.stringify({scope:oldScope,kind:'recorded_excerpt',citation:citations(oldScope)[0]})));
+ await pendingOlder;
+ assert.ok(map['#citationDetail'].textContent.includes(newScope));
+ assert.ok(!map['#citationDetail'].textContent.includes(oldScope));
+
+ map['#idxPaths'].value='fixture.docx';
+ fetchImpl=async(path)=>{assert.equal(path,'/api/index');return response(200,'application/json',JSON.stringify({ok:true,indexed:1,skipped:0,chunks:1,partial_sources:1,textless_pdf_pages:0,warnings:['Office image content not extracted <img>']}))};
+ await map['#btnIndex'].listeners.click();
+ assert.ok(map['#idxLog'].textContent.includes('PARTIAL: 1 sources'));
+ assert.ok(map['#idxLog'].textContent.includes('Office image content not extracted <img>'));
+ assert.ok(!map['#idxLog'].textContent.includes('PDF pages'));
+ assert.equal(map['#idxLog'].setHTML,0);
+ map['#crawlUrl'].value='https://fixture.invalid';
+ map['#crawlDepth'].value='1';
+ map['#crawlMax'].value='2';
+ fetchImpl=async(path)=>{assert.equal(path,'/api/crawl');return response(200,'application/json',JSON.stringify({ok:true,indexed:1,skipped:0,chunks:1,partial_sources:1,textless_pdf_pages:2,warnings:['Native PDF coverage is partial.']}))};
+ await map['#btnCrawl'].listeners.click();
+ assert.ok(map['#crawlLog'].textContent.includes('2 PDF pages without native text; OCR not performed.'));
+ assert.ok(map['#crawlLog'].textContent.includes('Native PDF coverage is partial.'));
+ assert.equal(map['#crawlLog'].setHTML,0);
 
  fetchImpl=async()=>response(500,'application/json','{"detail":"SECRET"}');await context.api.ask('q2');assert.equal(bubbles.at(-1).textContent,'Query unavailable. Check the local server logs.');assert.equal(map['#srcList'].children.length,0);
  fetchImpl=async()=>response(200,'text/event-stream',event({type:'error',message:'SECRET'}));await context.api.ask('q3');assert.equal(bubbles.at(-1).textContent,'Query failed. Check the local server logs.');

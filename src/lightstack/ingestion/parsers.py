@@ -19,7 +19,7 @@ CODE_EXTS = {
     ".ini", ".cfg", ".xml", ".css", ".scss", ".html", ".htm", ".kt", ".swift", ".scala",
 }
 TEXT_EXTS = {".md", ".markdown", ".txt", ".log", ".rst", ".tex"}
-DOCLING_EXTS = {".docx", ".pptx", ".png", ".jpg", ".jpeg", ".tiff", ".bmp"}
+DOCLING_EXTS = {".png", ".jpg", ".jpeg", ".tiff", ".bmp"}
 
 
 class ParseError(LightStackError):
@@ -287,7 +287,7 @@ def _parse_pdf(path: Path) -> Document:
     )
 
 
-def parse_file(path: str | Path) -> Document:
+def parse_file(path: str | Path, *, offline: bool = False) -> Document:
     p = Path(path)
     try:
         if p.is_symlink() or not p.is_file():
@@ -297,8 +297,14 @@ def parse_file(path: str | Path) -> Document:
     except OSError as e:
         raise ParseError(f"cannot read file: {p}") from e
     ext = p.suffix.lower()
+    if ext in {".docx", ".pptx"}:
+        from .native_office import parse_office
+
+        return parse_office(p)
 
     if ext in DOCLING_EXTS:
+        if offline:
+            raise ParseError("Docling conversion is disabled by the offline runtime policy; no OCR was performed")
         try:
             result = _get_docling().convert(str(p))
             text = result.document.export_to_markdown()

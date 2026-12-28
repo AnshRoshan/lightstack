@@ -35,6 +35,7 @@ class LLMConfig(BaseModel):
     base_url: str | None = None
     temperature: float = 0.2
     max_tokens: int = 2048
+    context_window_tokens: int | None = Field(default=None, ge=256, le=2_000_000)
 
 
 class RerankConfig(BaseModel):
@@ -151,8 +152,13 @@ VERTICAL_PRESETS: dict[str, dict] = {
 }
 
 
+class RuntimeConfig(BaseModel):
+    offline: bool = False
+
+
 class AppConfig(BaseModel):
     mode: str = "hybrid"
+    runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     vertical: str | None = None  # legal | medical | academic — applies domain presets
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
@@ -175,6 +181,8 @@ class AppConfig(BaseModel):
     def resolve_providers(self) -> AppConfig:
         """Fill in 'auto' choices based on mode + environment."""
         mode = self.mode.lower()
+        if self.runtime.offline and mode != "local":
+            raise ConfigError("offline runtime requires mode: local")
         if mode not in {"local", "cloud", "hybrid"}:
             raise ConfigError(f"mode must be local|cloud|hybrid, got {self.mode!r}")
 
@@ -256,6 +264,9 @@ class AppConfig(BaseModel):
             preset = VERTICAL_PRESETS[self.vertical]
             out.chunking = out.chunking.model_copy(update=preset["chunking"])
 
+        from .runtime_policy import validate_offline
+
+        validate_offline(out)
         return out
 
 
