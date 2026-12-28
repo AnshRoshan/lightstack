@@ -65,6 +65,8 @@ agent:
   fast_routing: false       # skip LLM classification only for narrowly recognized questions
   parallel_hybrid: false    # overlap dense and lexical hybrid retrieval
   diverse_evidence: false   # defer literal redundancy at identical observed locations; preserve score/order
+  batch_probe_embeddings: false  # one bounded call for exact decomposed probes; failed batch uses lexical fallback
+  hierarchical_context: false   # direct indexed parent/neighbor evidence; requires llm.context_window_tokens
 
 cache:
   enabled: true             # semantic response cache for near-duplicate questions
@@ -81,7 +83,7 @@ databases: {}
 
 index:
   root: .lightstack           # where indexes/manifest/cache live
-  lexical_profile: legacy-v1  # opt-in unicode-nfc-v1 requires explicit reset/reindex
+  lexical_profile: legacy-v1  # unicode-nfc-v1 or unicode-table-v1 require explicit reset/reindex
 
 server:
   host: 127.0.0.1

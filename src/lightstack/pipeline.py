@@ -23,7 +23,7 @@ from .provenance import normalize_locator
 from .providers.embeddings import EmbeddingProvider
 from .providers.llm import LLMProvider
 from .stores.graph.base import GraphStore
-from .stores.lexical import LEGACY_PROFILE, LexicalStore
+from .stores.lexical import LEGACY_PROFILE, TABLE_PROFILE, LexicalStore
 from .stores.vector import VectorStore
 from .types import Document
 from .utils import get_logger, load_jsonl, new_doc_id, now_iso, sha1, tokenizer_profile
@@ -206,12 +206,15 @@ def _document_content_hash(doc: Document) -> str:
         return sha1(doc.text)
     # Hash each body separately rather than duplicating large extracted
     # text in the canonical identity serialization.
-    return sha1(json.dumps(
-        ["segment-provenance/v2", sha1(doc.text), [
-            [sha1(segment.text), normalize_locator(segment.locator)] for segment in doc.segments
-        ], _native_extraction(doc)],
-        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-    ))
+    identity = ["segment-provenance/v2", sha1(doc.text), [
+        [sha1(segment.text), normalize_locator(segment.locator)] for segment in doc.segments
+    ], _native_extraction(doc)]
+    if any(segment.header_context is not None for segment in doc.segments):
+        identity.append([
+            sha1(json.dumps(segment.header_context.metadata(), ensure_ascii=False, sort_keys=True))
+            if segment.header_context is not None else None for segment in doc.segments
+        ])
+    return sha1(json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
 
 
 def _locator_meta(value: object) -> str:
@@ -219,7 +222,27 @@ def _locator_meta(value: object) -> str:
     return json.dumps({"locator": locator}, ensure_ascii=False, sort_keys=True) if locator is not None else "{}"
 
 
-def _lexical_pages(doc: Document) -> list[dict[str, str]]:
+def _table_search_fields(segment) -> dict[str, str]:
+    locator = normalize_locator(segment.locator)
+    if locator is None or locator["kind"] not in {"csv", "sheet"}:
+        return {}
+    search = locator.get("sheet", "")
+    meta = {}
+    context = segment.header_context
+    if context is not None:
+        header = context.locator
+        if (
+            header and header["kind"] == locator["kind"]
+            and header.get("sheet") == locator.get("sheet")
+            and header["end_row"] < locator["start_row"]
+            and locator["start_col"] <= header["start_col"] <= header["end_col"] <= locator["end_col"]
+        ):
+            search += ("\n" if search else "") + context.search_text
+            meta = context.metadata()
+    return {"header_search": search, "header_meta": json.dumps(meta, ensure_ascii=False, sort_keys=True)} if search else {}
+
+
+def _lexical_pages(doc: Document, *, table_headers: bool = False) -> list[dict[str, str]]:
     """Index bounded actual source segments, not guessed page numbers."""
     pages = []
     common = {"kind": "page", "doc_id": doc.id, "title": doc.title, "source": doc.source}
@@ -233,6 +256,7 @@ def _lexical_pages(doc: Document) -> list[dict[str, str]]:
             "id": "p" + sha1(identity),
             "body": segment.text[:_LEXICAL_PAGE_CHARS],
             "meta": _locator_meta(locator),
+            **(_table_search_fields(segment) if table_headers else {}),
         })
     if pages:
         return pages
@@ -644,6 +668,27 @@ class IngestionPipeline:
                     for c in chunks:
                         candidate = _locator_meta(c.metadata.get("locator"))
                         metadata[c.id] = candidate if candidate in allowed_locations else "{}"
+                    table_profile = self.cfg.index.lexical_profile == TABLE_PROFILE
+                    pages = _lexical_pages(doc, table_headers=table_profile)
+                    header_fields: dict[str, dict[str, str]] = {}
+                    if table_profile:
+                        seen_locations = set()
+                        for segment in doc.segments:
+                            location = _locator_meta(segment.locator)
+                            if location in seen_locations:
+                                header_fields.pop(location, None)
+                            else:
+                                seen_locations.add(location)
+                                header_fields[location] = _table_search_fields(segment)
+                        derived_bytes = sum(
+                            len(row.get("header_search", "").encode("utf8")) + len(row.get("header_meta", "").encode("utf8"))
+                            for row in pages
+                        ) + sum(
+                            sum(len(value.encode("utf8")) for value in header_fields.get(metadata[c.id], {}).values())
+                            for c in chunks
+                        )
+                        if derived_bytes > 16 * 1024 * 1024:
+                            raise ValueError("table ranking context exceeds the per-document limit")
                     vectors = None
                     if chunks:
                         texts = [c.embed_text for c in chunks]
@@ -697,7 +742,7 @@ class IngestionPipeline:
                             vectors,
                         )
                         self.lexical.add(
-                            _lexical_pages(doc) + [
+                            pages + [
                                 {
                                     "id": c.id,
                                     "kind": "chunk",
@@ -706,6 +751,7 @@ class IngestionPipeline:
                                     "body": c.text,
                                     "source": c.metadata.get("source", ""),
                                     "meta": metadata[c.id],
+                                    **header_fields.get(metadata[c.id], {}),
                                 }
                                 for c in chunks
                             ]
@@ -771,10 +817,14 @@ class IngestionPipeline:
         for path in files:
             try:
                 options = self.cfg.ocr.options()
+                kwargs = {}
+                if self.cfg.runtime.offline:
+                    kwargs["offline"] = True
                 if options is not None:
-                    docs.append(parse_file(path, offline=self.cfg.runtime.offline, ocr_options=options))
-                else:
-                    docs.append(parse_file(path, offline=True) if self.cfg.runtime.offline else parse_file(path))
+                    kwargs["ocr_options"] = options
+                if self.cfg.index.lexical_profile == TABLE_PROFILE:
+                    kwargs["table_headers"] = True
+                docs.append(parse_file(path, **kwargs))
             except Exception as e:
                 log.warning("parse failed %s: %s", path, e)
                 failures.append((path, f"{path}: {e}"))

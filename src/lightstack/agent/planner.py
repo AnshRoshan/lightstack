@@ -65,10 +65,27 @@ def decomposed_search(
     parallel_hybrid: bool = False,
     on_degraded: Callable[[], None] | None = None,
     diverse_evidence: bool = False,
+    batch_probe_embeddings: bool = False,
 ) -> tuple[list[str], list[RetrievedItem]]:
     """Returns (sub_queries_used, fused_items), with one bounded layer of concurrency."""
     sub_queries = decompose(llm, question)
     parallel_legs = parallel_hybrid and len(sub_queries) == 1
+    probe_embeddings = embeddings
+    if batch_probe_embeddings and len(sub_queries) > 1 and top_k > 0 and workers > 0:
+        from ..retrieval.probe_batch import prepare_probe_embeddings
+
+        # Keep existing retrieval behavior if metadata is unavailable or corrupt.
+        # Passing a known index dimension prevents a mismatched batch from being
+        # handed to any worker; the original dimension gate remains authoritative.
+        try:
+            get_meta = getattr(vector_store, "get_meta", None)
+            expected_dim = get_meta().get("dim") if callable(get_meta) else None
+        except Exception as exc:
+            log.debug("probe batch skipped: index dimension unavailable (%s)", type(exc).__name__)
+        else:
+            probe_embeddings = prepare_probe_embeddings(
+                embeddings, sub_queries, enabled=True, expected_dim=expected_dim,
+            )
 
     def run_one(sub: str) -> tuple[str, list[RetrievedItem] | None, bool]:
         degraded = False
@@ -79,7 +96,7 @@ def decomposed_search(
 
         try:
             items = hybrid_search(
-                embeddings, vector_store, lexical_store, sub, top_k=top_k * 2,
+                probe_embeddings, vector_store, lexical_store, sub, top_k=top_k * 2,
                 parallel=parallel_legs, on_degraded=mark_probe_degraded,
             )
             return sub, items, degraded

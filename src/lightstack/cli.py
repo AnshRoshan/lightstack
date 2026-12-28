@@ -276,6 +276,61 @@ def index_backup_verify_command(
     typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
 
 
+@app.command("retrieval-experiment")
+def retrieval_experiment_command(
+    cases_file: Path = typer.Argument(..., help="Explicit local labeled experiment YAML"),
+    profiles: list[str] = typer.Option([], "--profile", help="Repeat to select declared profiles"),
+    baseline: str = typer.Option("hybrid_serial", "--baseline", help="One of the selected profiles"),
+    top_k: int = typer.Option(8, "--top-k", min=1, max=64),
+    writers_stopped: bool = typer.Option(False, "--writers-stopped", help="Confirm all index writers are stopped"),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Run a paired retrieval-only experiment; report bounded aggregate metrics only."""
+    from .config import load_config
+    from .eval.experiment_matrix import (
+        PROFILES,
+        MatrixError,
+        load_experiment_cases,
+        run_experiment_matrix,
+    )
+    from .service import LightStack
+
+    try:
+        if not writers_stopped:
+            raise MatrixError("stop all index writers and explicitly confirm --writers-stopped")
+        cases = load_experiment_cases(cases_file)
+        cfg = load_config(_effective_config(config)).resolve_providers()
+        root = cfg.resolved_root()
+        if root.is_symlink() or not root.is_dir():
+            raise MatrixError("experiment requires an existing local index directory")
+        report = run_experiment_matrix(
+            LightStack(cfg), cases, variants=profiles or PROFILES,
+            baseline=baseline, top_k=top_k,
+        )
+    except MatrixError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    except Exception:
+        typer.echo("experiment configuration or local corpus unavailable", err=True)
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
+
+
+@app.command("score-evidence")
+def score_evidence_command(
+    bundle: Path = typer.Argument(..., help="Explicit local annotated multi-evidence JSON bundle"),
+):
+    """Score supplied local annotations; no retrieval, generation, judge or remote model."""
+    from .eval.multi_evidence import MultiEvidenceError, score_multi_evidence_file
+
+    try:
+        report = score_multi_evidence_file(bundle)
+    except MultiEvidenceError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
+
+
 @app.command()
 def reset(
     yes: bool = typer.Option(False, "--yes", "-y", prompt=False),

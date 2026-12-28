@@ -22,6 +22,7 @@ from .cache import (
 from .citation_inspection import CitationSnapshots, CitationStale
 from .config import AppConfig, load_config
 from .errors import ConfigError, LightStackError
+from .metadata_filters import FilterUnavailable, MetadataFilter
 from .pipeline import (
     IngestionPipeline,
     IngestStats,
@@ -36,7 +37,7 @@ from .providers.embeddings import EmbeddingProvider, make_embedding_provider
 from .providers.llm import LLMProvider, make_llm_provider, read_stream_result
 from .providers.reranker import Reranker, make_reranker
 from .stores.graph.base import GraphStore
-from .stores.lexical import LEGACY_PROFILE, LexicalStore
+from .stores.lexical import LEGACY_PROFILE, TABLE_PROFILE, LexicalStore
 from .stores.sql_catalog import SQLCatalog
 from .stores.vector import VectorStore
 from .types import Answer, RetrievedItem
@@ -279,7 +280,12 @@ class LightStack:
             failures = 0
             for path, source in uploads:
                 try:
-                    doc = parse_file(path, offline=True, ocr_options=ocr) if ocr is not None else parse_file(path, offline=True)
+                    kwargs = {"offline": True}
+                    if ocr is not None:
+                        kwargs["ocr_options"] = ocr
+                    if self.cfg.index.lexical_profile == TABLE_PROFILE:
+                        kwargs["table_headers"] = True
+                    doc = parse_file(path, **kwargs)
                     doc.id, doc.source = 'd' + sha1(source)[:20], source
                     docs.append(doc)
                 except Exception as exc:
@@ -320,6 +326,7 @@ class LightStack:
             strip_refinement=self.cfg.agent.strip_refinement,
             parallel_hybrid=self.cfg.agent.parallel_hybrid,
             diverse_evidence=self.cfg.agent.diverse_evidence,
+            batch_probe_embeddings=self.cfg.agent.batch_probe_embeddings,
             offline=self.cfg.runtime.offline,
             prompt_budget=PromptBudget.from_config(self.cfg.llm),
         )
@@ -423,6 +430,7 @@ class LightStack:
         session_id: str | None = None,
         *,
         inspect_citations: bool = False,
+        metadata_filter: MetadataFilter | None = None,
     ):
         """Public entry: wraps the core stream with a trace id and audit persistence."""
         import uuid
@@ -432,7 +440,8 @@ class LightStack:
         with self._operation():
             revision = ready_corpus_revision(self.root) if inspect_citations else None
             persisted = False
-            for event in self._stream_core(question, mode, top_k, use_cache, session_id):
+            filter_options = {"metadata_filter": metadata_filter} if metadata_filter is not None else {}
+            for event in self._stream_core(question, mode, top_k, use_cache, session_id, **filter_options):
                 if event.get("type") in ("start", "done"):
                     event.setdefault("trace_id", trace_id)
                 if events is not None:
@@ -491,17 +500,34 @@ class LightStack:
         top_k: int | None = None,
         use_cache: bool = True,
         session_id: str | None = None,
+        *,
+        metadata_filter: MetadataFilter | None = None,
     ):
         mode = (mode or "auto").lower()
         if mode not in ALL_MODES:
             yield {"type": "error", "message": f"unknown mode {mode!r}; valid: {sorted(ALL_MODES)}"}
             return
 
+        filter_revision = None
+        if metadata_filter is not None:
+            if mode not in EVIDENCE_CACHE_MODES:
+                yield {"type": "error", "code": "metadata_filter_unavailable",
+                       "message": "Metadata filters require explicit lexical, vector, or hybrid mode."}
+                return
+            filter_revision = ready_corpus_revision(self.root)
+            if filter_revision is None:
+                yield {"type": "error", "code": "metadata_filter_unavailable",
+                       "message": "Metadata filters require a ready indexed corpus."}
+                return
+            # A scoped turn must not receive or persist another document's
+            # conversational context, or reuse any shared answer/evidence cache.
+            session_id = None
+
         try:
             self.lexical.validate_profile()
         except LightStackError:
             yield {
-                "type": "error", "code": "lexical_profile_mismatch",
+                "type": "error", "code": "metadata_filter_unavailable" if metadata_filter is not None else "lexical_profile_mismatch",
                 "message": "The lexical index profile is incompatible; explicit reset and re-index required.",
             }
             return
@@ -574,7 +600,7 @@ class LightStack:
             if exact_identifier is not None:
                 search_query = exact_identifier
 
-        stateless_cache = use_cache and session_id is None and exact_identifier is None
+        stateless_cache = use_cache and session_id is None and exact_identifier is None and metadata_filter is None
         evidence_requested = stateless_cache and self.cfg.cache.evidence_enabled and mode in EVIDENCE_CACHE_MODES
         evidence_revision = ready_corpus_revision(self.root) if evidence_requested else None
         cache_requested = (
@@ -593,6 +619,7 @@ class LightStack:
                 if mode in {"vector", "hybrid", "auto", "agentic"}:
                     yield {
                         "type": "error",
+                        **({"code": "metadata_filter_unavailable"} if metadata_filter is not None else {}),
                         "message": "The indexed embedding profile differs; rebuild or use lexical mode.",
                     }
                     return
@@ -639,6 +666,8 @@ class LightStack:
                 options.update(read_evidence=read_evidence, capture_evidence=capture_evidence)
             if exact_identifier is not None:
                 options["exact_identifier"] = exact_identifier
+            if metadata_filter is not None:
+                options.update(metadata_filter=metadata_filter, filter_revision=filter_revision)
             for event in self._stream_direct(question, mode, top_k, search_query, history, **options):
                 if event["type"] == "done":
                     pending_done = event
@@ -657,6 +686,9 @@ class LightStack:
                     yield event
 
         if pending_done is None:
+            return
+        if metadata_filter is not None and ready_corpus_revision(self.root) != filter_revision:
+            yield {"type": "error", "code": "metadata_filter_unavailable", "message": "The filtered corpus changed."}
             return
 
         # ---- atomic-claim verification + evidence manifest ----
@@ -700,6 +732,9 @@ class LightStack:
                     }
                 pending_done["confidence"] = confidence
                 pending_done["manifest"] = manifest
+                if metadata_filter is not None and ready_corpus_revision(self.root) != filter_revision:
+                    yield {"type": "error", "code": "metadata_filter_unavailable", "message": "The filtered corpus changed."}
+                    return
                 yield {"type": "verification", "manifest": manifest}
             except Exception:
                 log.exception("verification pass failed")
@@ -710,6 +745,9 @@ class LightStack:
         if "confidence" not in pending_done:
             verdict = ctx.last_verdict if ctx is not None else None
             pending_done["confidence"] = _confidence(verdict, len(pending_done.get("citations") or []))
+        if metadata_filter is not None and ready_corpus_revision(self.root) != filter_revision:
+            yield {"type": "error", "code": "metadata_filter_unavailable", "message": "The filtered corpus changed."}
+            return
         if (
             not pending_done.get("error") and pending_done.get("answer")
             and (mode in DIRECT_MODES or self.cfg.generation.verify_answers)
@@ -763,6 +801,7 @@ class LightStack:
         self, question: str, mode: str, top_k: int | None,
         on_degraded: Callable[[], None] | None = None,
         *, exact_identifier: str | None = None,
+        metadata_filter: MetadataFilter | None = None,
     ):
         from .graphrag.search import global_search, local_search
         from .retrieval.lexical_rag import search_chunks, search_identifier_candidates
@@ -770,11 +809,13 @@ class LightStack:
 
         k = top_k or self.cfg.agent.top_k
         extra_context: list[str] = []
+        filtered = {"metadata_filter": metadata_filter} if metadata_filter is not None else {}
         if mode == "vector":
             return semantic_search(
                 self.embeddings, self.vector, question, k,
                 reranker=self._direct_reranker(), on_degraded=on_degraded,
                 diverse_evidence=self.cfg.agent.diverse_evidence,
+                **filtered,
             ), extra_context
         if mode == "lexical":
             if exact_identifier is not None:
@@ -796,6 +837,7 @@ class LightStack:
             return search_chunks(
                 self.lexical, question, k, reranker=self._direct_reranker(), on_degraded=on_degraded,
                 diverse_evidence=self.cfg.agent.diverse_evidence,
+                **filtered,
             ), extra_context
         if mode == "hybrid":
             return hybrid_search(
@@ -803,6 +845,7 @@ class LightStack:
                 reranker=self._direct_reranker(), on_degraded=on_degraded,
                 parallel=self.cfg.agent.parallel_hybrid,
                 diverse_evidence=self.cfg.agent.diverse_evidence,
+                **filtered,
             ), extra_context
         if mode in {"graph", "global"}:
             graph = None if self._graph_is_stale() else self.graph
@@ -831,11 +874,21 @@ class LightStack:
         read_evidence: Callable[[], list[RetrievedItem] | None] | None = None,
         capture_evidence: Callable[[list[RetrievedItem]], None] | None = None,
         exact_identifier: str | None = None,
+        metadata_filter: MetadataFilter | None = None,
+        filter_revision: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         from .agent.tools import ToolContext
 
         budget = PromptBudget.from_config(self.cfg.llm)
+        hierarchy_revision = (
+            ready_corpus_revision(self.root)
+            if self.cfg.agent.hierarchical_context and budget is not None
+            and mode in {"lexical", "vector", "hybrid"}
+            and exact_identifier is None and metadata_filter is None
+            else None
+        )
         yield {"type": "start", "mode": mode, "tools": [f"{mode}_retrieval"],
+               **({"metadata_filter": metadata_filter.model_dump(exclude_none=True)} if metadata_filter is not None else {}),
                **({"prompt_budget": budget.metadata()} if budget is not None else {})}
 
         if mode in {"graph", "global"} and (
@@ -871,7 +924,8 @@ class LightStack:
                 location = format_locator(item.locator)
                 label = f"{item.source}, {location}" if location else item.source
                 text = item.text if budget is not None else item.text[:2500]
-                context_blocks.append(f"[{ref}] {item.title} ({label})\n{text}")
+                supplemental = "Supplemental indexed context: " if item.origin == "context" else ""
+                context_blocks.append(f"[{ref}] {supplemental}{item.title} ({label})\n{text}")
             context_blocks += additional
             context_text = "\n\n".join(context_blocks) if context_blocks else "(nothing retrieved)"
             synthesis = (
@@ -896,6 +950,10 @@ class LightStack:
             cached_items = read_evidence() if read_evidence is not None else None
             if cached_items is None:
                 exact = {"exact_identifier": exact_identifier} if exact_identifier is not None else {}
+                if metadata_filter is not None:
+                    if ready_corpus_revision(self.root) != filter_revision:
+                        raise FilterUnavailable("The filtered corpus changed.")
+                    exact["metadata_filter"] = metadata_filter
                 items, extra_context = self._retrieve_direct(
                     search_query or question, mode, top_k, mark_degraded, **exact,
                 )
@@ -906,11 +964,19 @@ class LightStack:
                     capture_evidence(items)
             else:
                 items, extra_context = cached_items, []
+            if metadata_filter is not None and (
+                ready_corpus_revision(self.root) != filter_revision
+                or extra_context or not all(metadata_filter.matches(
+                    {"doc_id": item.doc_id, "locator": item.locator}
+                ) for item in items)
+            ):
+                raise FilterUnavailable("The filtered corpus could not honor the metadata scope.")
         except Exception:
             log.exception("direct retrieval failed")
-            reason = "Retrieval did not complete."
-            yield {"type": "error", "message": reason}
-            yield {"type": "done", "answer": "", "citations": [], "steps": [], "error": reason}
+            reason = "Metadata-filtered retrieval unavailable; narrow the filter or check the index." if metadata_filter is not None else "Retrieval did not complete."
+            code = {"code": "metadata_filter_unavailable"} if metadata_filter is not None else {}
+            yield {"type": "error", "message": reason, **code}
+            yield {"type": "done", "answer": "", "citations": [], "steps": [], "error": reason, **code}
             return
 
         history_block = ""
@@ -949,10 +1015,32 @@ class LightStack:
             from .memory import format_history
 
             history_block = f"\n\nRECENT CONVERSATION (for continuity, do not cite):\n{format_history(history)}"
+        ranked_items = items
+        context_profile = None
+        if budget is not None and hierarchy_revision is not None and ranked_items and not degraded:
+            from .retrieval.hierarchical import HIERARCHY_PROFILE, expand_stable_context
+
+            try:
+                supplements = expand_stable_context(
+                    ranked_items, self.vector.context_anchors, self.vector.context_neighbors, self.lexical.context_parents,
+                    expected_revision=hierarchy_revision, read_revision=lambda: ready_corpus_revision(self.root),
+                    enabled=True, on_degraded=mark_degraded,
+                )
+                # Only spare capacity after rank selection, framing and history
+                # may be used for optional context. Never evict a ranked item.
+                selected_supplements = budget.select_segments(
+                    [entry.item for entry in supplements],
+                    lambda selected: [compose([*ranked_items, *selected], extra_context, history_block)[0]],
+                )
+                if selected_supplements:
+                    items = [*ranked_items, *selected_supplements]
+                    context_profile = HIERARCHY_PROFILE
+            except Exception:
+                mark_degraded()
         synthesis, refs, citations = compose(items, extra_context, history_block)
 
         verdict = None
-        if self.cfg.agent.evidence_grading and (items or exact_identifier is None):
+        if self.cfg.agent.evidence_grading and (items or (exact_identifier is None and metadata_filter is None)):
             try:
                 from .retrieval.evaluator import EvidenceGrader
 
@@ -961,7 +1049,7 @@ class LightStack:
                     llm=self.llm,
                     reranker=None if exact_identifier is not None else self._direct_reranker(),
                 )
-                verdict = grader.grade(search_query or question, items)["action"]
+                verdict = grader.grade(search_query or question, ranked_items)["action"]
             except Exception:
                 verdict = None
         yield {
@@ -972,9 +1060,13 @@ class LightStack:
             "verdict": verdict,
             **({"degraded": True} if degraded else {}),
             **({"evidence_cached": True} if cached_items is not None else {}),
+            **({
+                "hierarchy_profile": context_profile, "ranked_count": len(ranked_items),
+                "supplemental_count": len(items) - len(ranked_items),
+            } if context_profile is not None else {}),
         }
 
-        if not citations and (self.cfg.generation.verify_answers or exact_identifier is not None):
+        if not citations and (self.cfg.generation.verify_answers or exact_identifier is not None or metadata_filter is not None):
             yield {
                 "type": "done", "answer": "I couldn't find enough indexed evidence to answer.",
                 "citations": [], "steps": [], "error": None, "abstained": True, "confidence": 0.05,
@@ -999,7 +1091,7 @@ class LightStack:
         else:
             answer_text, citations, abstained = ground_answer(
                 result.content or "", citations,
-                require_citation=self.cfg.generation.verify_answers or exact_identifier is not None,
+                require_citation=self.cfg.generation.verify_answers or exact_identifier is not None or metadata_filter is not None,
             )
         steps = [{"step": 1, "tool": f"{mode}_retrieval", "args": {"top_k": top_k or self.cfg.agent.top_k}}]
         yield {
@@ -1016,12 +1108,14 @@ class LightStack:
     def query(
         self, question: str, mode: str = "auto", top_k: int | None = None, session_id: str | None = None,
         *, use_cache: bool = True,
+        metadata_filter: MetadataFilter | None = None,
     ) -> Answer:
         from .types import Answer, Citation
 
         mode = (mode or "auto").lower()
         answer_text, citations, steps = "", [], []
-        for event in self.stream_query(question, mode=mode, top_k=top_k, session_id=session_id, use_cache=use_cache):
+        options = {"metadata_filter": metadata_filter} if metadata_filter is not None else {}
+        for event in self.stream_query(question, mode=mode, top_k=top_k, session_id=session_id, use_cache=use_cache, **options):
             if event["type"] == "done":
                 answer_text = event.get("answer", "")
                 citations = [Citation(**c) for c in event.get("citations", [])]

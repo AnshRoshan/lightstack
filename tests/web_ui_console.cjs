@@ -18,11 +18,12 @@ class Node {
  insertAdjacentHTML(_,s){this._html+=s}
  querySelector(s){if(s==='.bubble'){if(!this.bubble){this.bubble=new Node('bubble');bubbles.push(this.bubble)}return this.bubble} if(s==='.trace:last-of-type')return this.children.filter(x=>x.className==='trace').at(-1)||null;return null}
 }
-const map={};const bubbles=[];for(const s of ['#messages','#srcList','#mode','#status','#sysInfo','#modeDesc','#ask','#q','#send','#btnIndex','#idxLog','#idxPaths','#idxRecursive','#idxEnrich','#idxGraph','#btnCrawl','#crawlLog','#crawlUrl','#crawlDepth','#crawlMax','#citationInspector','#citationHeading','#citationDetail','#citationBack','#uploadFiles','#uploadAvailability','#uploadDrop','#uploadSelected','#uploadQueue','#uploadLog','#stageUploads','#indexUploads'])map[s]=new Node(s);
+const map={};const bubbles=[];for(const s of ['#messages','#srcList','#mode','#status','#sysInfo','#modeDesc','#ask','#q','#send','#btnIndex','#idxLog','#idxPaths','#idxRecursive','#idxEnrich','#idxGraph','#btnCrawl','#crawlLog','#crawlUrl','#crawlDepth','#crawlMax','#citationInspector','#citationHeading','#citationDetail','#citationBack','#uploadFiles','#uploadAvailability','#uploadDrop','#uploadSelected','#uploadQueue','#uploadLog','#stageUploads','#indexUploads','#metadataFilters','#filterSummary','#filterError','#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel'])map[s]=new Node(s);
+for(const s of ['#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel'])map[s].value='';
 const document={querySelector:s=>map[s]||new Node(s),querySelectorAll:()=>[],createElement:()=>new Node(),createTextNode:s=>{const n=new Node('text');n.textContent=s;return n},getElementById:()=>null};
 const storage=new Map();const localStorage={getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)};
 const context={document,localStorage,crypto:{randomUUID:()=> 'session'},fetch:(...a)=>{calls.push(a);return fetchImpl(...a)},prompt:s=>{prompts.push(s);return 'TEST-TOKEN'},TextDecoder,JSON,Number,String,Array,Object,Error,console};context.globalThis=context;
-vm.runInNewContext(js+'\nglobalThis.api={ask,boot,authorizedFetch,renderSources,refreshUploads};',context);
+vm.runInNewContext(js+'\nglobalThis.api={ask,boot,authorizedFetch,renderSources,refreshUploads,readMetadataFilter};',context);
 const response=(status,contentType='application/json',body='')=>({status,ok:status>=200&&status<300,headers:{get:()=>contentType},body:contentType.startsWith('text/event-stream')?{getReader:()=>{let sent=false;return {read:async()=>{if(sent)return {done:true};sent=true;return {done:false,value:new TextEncoder().encode(body)}}}}}:null,json:async()=>JSON.parse(body||'{}')});
 (async()=>{
  let statusCalls=0;fetchImpl=async(path,opts)=>{if(path==='/api/modes')return response(200,'application/json',JSON.stringify([{id:'auto',description:'auto'}]));if(path==='/api/status'){statusCalls++;if(statusCalls===1)return response(401);assert.equal(opts.headers.Authorization,'Bearer TEST-TOKEN');return response(200,'application/json',JSON.stringify({mode:'<img>',llm:{provider:'p',model:'m'},vector_chunks:2}))}throw Error(path)};
@@ -142,6 +143,27 @@ const response=(status,contentType='application/json',body='')=>({status,ok:stat
  await map['#indexUploads'].listeners.click();
  assert.equal(indexCalls,1);
  assert.equal(map['#uploadQueue'].children.length,0);
+
+ assert.equal(context.api.readMetadataFilter(),null);
+ map['#filterDocs'].value='docB, docA';
+ map['#filterDocs'].listeners.input();
+ assert.ok(map['#filterSummary'].textContent.includes('configured'));
+ assert.throws(()=>context.api.readMetadataFilter(),/explicit/);
+ map['#mode'].value='hybrid';
+ map['#filterKind'].value='page';map['#filterStart'].value='2';map['#filterEnd'].value='5';
+ const filter=context.api.readMetadataFilter();
+ assert.deepEqual(JSON.parse(JSON.stringify(filter)),{doc_ids:['docB','docA'],locator:{kind:'page',start:2,end:5}});
+ map['#filterDocs'].value='../private';
+ assert.throws(()=>context.api.readMetadataFilter(),/exact document IDs/);
+ map['#filterDocs'].value='docB, docA';
+ fetchImpl=async(path,opts)=>{
+   assert.equal(path,'/api/query');
+   assert.deepEqual(JSON.parse(opts.body).metadata_filter,JSON.parse(JSON.stringify(filter)));
+   return response(200,'text/event-stream',event({type:'error',code:'metadata_filter_unavailable',message:'unsafe'}));
+ };
+ await context.api.ask('filtered query',filter);
+ assert.ok(bubbles.at(-1).textContent.includes('Metadata-filtered retrieval unavailable'));
+ assert.ok(!bubbles.at(-1).textContent.includes('unsafe'));
 
  fetchImpl=async()=>response(500,'application/json','{"detail":"SECRET"}');await context.api.ask('q2');assert.equal(bubbles.at(-1).textContent,'Query unavailable. Check the local server logs.');assert.equal(map['#srcList'].children.length,0);
  fetchImpl=async()=>response(200,'text/event-stream',event({type:'error',message:'SECRET'}));await context.api.ask('q3');assert.equal(bubbles.at(-1).textContent,'Query failed. Check the local server logs.');

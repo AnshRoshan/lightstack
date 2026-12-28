@@ -116,10 +116,15 @@ class _TableBudget:
         return text
 
 
-def _parse_csv(path: Path) -> Document:
+def _parse_csv(path: Path, *, table_headers: bool = False) -> Document:
     budget = _TableBudget()
     segments: list[DocumentSegment] = []
     header: list[str] = []
+    observed_header = None
+    derived_chars = 0
+    if table_headers:
+        from .table_headers import csv_first_record, csv_row_header
+
     try:
         with path.open("r", encoding="utf-8-sig", newline="") as stream:
             # Row numbers are logical records, including the header (row 1);
@@ -127,8 +132,15 @@ def _parse_csv(path: Path) -> Document:
             for number, cells in enumerate(csv.reader(stream, strict=True), start=1):
                 if number == 1:
                     header = cells
+                    if table_headers:
+                        observed_header = csv_first_record(cells)
                 text = budget.row(cells)
                 if text:
+                    context = csv_row_header(observed_header, number, cells) if table_headers else None
+                    if context is not None:
+                        derived_chars += len(context.search_text)
+                        if derived_chars > MAX_EXTRACTED_CHARS:
+                            raise ParseError("table header context exceeds the extraction limit")
                     segments.append(
                         DocumentSegment(
                             text=text,
@@ -139,6 +151,7 @@ def _parse_csv(path: Path) -> Document:
                                 "start_col": 1,
                                 "end_col": len(cells),
                             },
+                            header_context=context,
                         )
                     )
     except (OSError, UnicodeError, csv.Error) as e:
@@ -171,7 +184,7 @@ def _check_workbook_archive(path: Path) -> None:
         raise ParseError(f"invalid XLSX archive: {path.name}") from e
 
 
-def _parse_xlsx(path: Path) -> Document:
+def _parse_xlsx(path: Path, *, table_headers: bool = False) -> Document:
     try:
         from openpyxl import load_workbook
     except ImportError as e:
@@ -180,6 +193,10 @@ def _parse_xlsx(path: Path) -> Document:
     _check_workbook_archive(path)
     budget = _TableBudget()
     segments: list[DocumentSegment] = []
+    derived_chars = 0
+    if table_headers:
+        from .table_headers import bind_xlsx_header, xlsx_declared_tables, xlsx_row_header
+
     try:
         # Read cached cell values only. No formula execution, macros, external
         # link loading, rendering, or OCR. Missing cached formulas stay blank.
@@ -189,12 +206,25 @@ def _parse_xlsx(path: Path) -> Document:
                 # Ignore possibly incorrect producer dimensions; iterate actual
                 # XML rows with explicit resource caps, preserving row indices.
                 sheet.reset_dimensions()
+                tables = xlsx_declared_tables(workbook._archive, sheet._worksheet_path, sheet.title) if table_headers else ()
+                headers = {}
                 for number, values in enumerate(sheet.iter_rows(values_only=True), start=1):
                     if len(values) > MAX_TABLE_COLUMNS:
                         raise ParseError("worksheet exceeds the column extraction limit")
                     cells = ["" if value is None else str(value) for value in values]
                     text = budget.row(cells)
+                    if table_headers:
+                        for table in tables:
+                            if table.header_row == number:
+                                observed = bind_xlsx_header(table, number, list(values))
+                                if observed is not None:
+                                    headers[table] = observed
                     if text:
+                        context = xlsx_row_header(tables, headers, number, list(values)) if table_headers else None
+                        if context is not None:
+                            derived_chars += len(context.search_text)
+                            if derived_chars > MAX_EXTRACTED_CHARS:
+                                raise ParseError("table header context exceeds the extraction limit")
                         segments.append(
                             DocumentSegment(
                                 text=text,
@@ -206,6 +236,7 @@ def _parse_xlsx(path: Path) -> Document:
                                     "start_col": 1,
                                     "end_col": len(cells),
                                 },
+                                header_context=context,
                             )
                         )
             sheet_count = len(workbook.worksheets)
@@ -328,6 +359,7 @@ def _parse_pdf(path: Path, *, ocr_options: OcrOptions | None = None) -> Document
 
 def parse_file(
     path: str | Path, *, offline: bool = False, ocr_options: OcrOptions | None = None,
+    table_headers: bool = False,
 ) -> Document:
     p = Path(path)
     try:
@@ -356,9 +388,9 @@ def parse_file(
             raise ParseError(f"could not parse {p.name} as {ext.lstrip('.')}") from e
 
     if ext == ".csv":
-        return _parse_csv(p)
+        return _parse_csv(p, table_headers=table_headers)
     if ext == ".xlsx":
-        return _parse_xlsx(p)
+        return _parse_xlsx(p, table_headers=table_headers)
     if ext == ".pdf":
         return _parse_pdf(p, ocr_options=ocr_options)
     if ext in CODE_EXTS:

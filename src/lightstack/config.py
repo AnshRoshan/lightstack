@@ -76,6 +76,8 @@ class AgentConfig(BaseModel):
     fast_routing: bool = False  # conservative no-LLM routing for narrowly recognized questions
     parallel_hybrid: bool = False  # overlap independent dense and lexical retrieval legs
     diverse_evidence: bool = False  # defer literal redundancy at the same observed location
+    batch_probe_embeddings: bool = False  # one bounded embedding call for decomposed probes
+    hierarchical_context: bool = False  # direct indexed supplements; requires a configured prompt budget
 
 
 class CacheConfig(BaseModel):
@@ -89,7 +91,7 @@ class CacheConfig(BaseModel):
 
 class IndexConfig(BaseModel):
     root: str = ".lightstack"
-    lexical_profile: Literal["legacy-v1", "unicode-nfc-v1"] = "legacy-v1"
+    lexical_profile: Literal["legacy-v1", "unicode-nfc-v1", "unicode-table-v1"] = "legacy-v1"
 
 
 class GenerationConfig(BaseModel):

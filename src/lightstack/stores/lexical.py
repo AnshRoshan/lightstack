@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import unicodedata
@@ -12,14 +13,16 @@ from typing import Any
 import tantivy
 
 from ..errors import StoreError
-from ..provenance import locator_from_meta
+from ..metadata_filters import MAX_METADATA_SCAN, FilterUnavailable, MetadataFilter, eligible_ids
+from ..provenance import locator_from_meta, normalize_locator
 from ..utils import get_logger
 
 log = get_logger("lightstack.lexical")
 
 LEGACY_PROFILE = "legacy-v1"
 UNICODE_PROFILE = "unicode-nfc-v1"
-_LEXICAL_PROFILES = (LEGACY_PROFILE, UNICODE_PROFILE)
+TABLE_PROFILE = "unicode-table-v1"
+_LEXICAL_PROFILES = (LEGACY_PROFILE, UNICODE_PROFILE, TABLE_PROFILE)
 _UNICODE_TOKENIZER = "lightstack_unicode_nfc_v1"
 _UNICODE_SEARCH_FIELDS = ("title_search", "body_search")
 _LITERAL_SEARCH_FIELDS = ("title", "body")
@@ -37,9 +40,12 @@ def _schema_for(profile: str) -> tantivy.Schema:
     b.add_text_field("body", stored=True)
     b.add_text_field("source", stored=True, tokenizer_name="raw")
     b.add_text_field("meta", stored=True, tokenizer_name="raw")
-    if profile == UNICODE_PROFILE:
+    if profile in {UNICODE_PROFILE, TABLE_PROFILE}:
         for field in _UNICODE_SEARCH_FIELDS:
             b.add_text_field(field, tokenizer_name=_UNICODE_TOKENIZER)
+    if profile == TABLE_PROFILE:
+        b.add_text_field("header_search", tokenizer_name=_UNICODE_TOKENIZER)
+        b.add_text_field("header_meta", stored=True, tokenizer_name="raw")
     return b.build()
 
 
@@ -76,7 +82,7 @@ class LexicalStore:
         return _schema_for(self._profile)
 
     def _register(self, index: tantivy.Index) -> None:
-        if self._profile == UNICODE_PROFILE:
+        if self._profile in {UNICODE_PROFILE, TABLE_PROFILE}:
             index.register_tokenizer(_UNICODE_TOKENIZER, _unicode_analyzer())
 
     def _existing_index(self) -> tantivy.Index | None:
@@ -142,13 +148,16 @@ class LexicalStore:
                 "source": [str(d.get("source", ""))],
                 "meta": [str(d.get("meta", "{}"))],
             }
-            if self._profile == UNICODE_PROFILE:
+            if self._profile in {UNICODE_PROFILE, TABLE_PROFILE}:
                 # Derived search data only; raw originals remain the citation
                 # and exact identifier retrieval authority.
                 fields.update({
                     "title_search": [unicodedata.normalize("NFC", fields["title"][0])],
                     "body_search": [unicodedata.normalize("NFC", fields["body"][0])],
                 })
+            if self._profile == TABLE_PROFILE:
+                fields["header_search"] = [unicodedata.normalize("NFC", str(d.get("header_search", "")))]
+                fields["header_meta"] = [str(d.get("header_meta", "{}"))]
             writer.add_document(tantivy.Document(**fields))
         writer.commit()
         writer.wait_merging_threads()
@@ -177,27 +186,44 @@ class LexicalStore:
             "locator": locator_from_meta(doc["meta"][0] if doc.get("meta") else None),
         }
 
-    def search(self, query: str, kind: str | None = None, top_k: int = 10) -> list[dict[str, Any]]:
+    def search(
+        self, query: str, kind: str | None = None, top_k: int = 10, *,
+        metadata_filter: MetadataFilter | None = None,
+    ) -> list[dict[str, Any]]:
         q = _BAD_QUERY_CHARS.sub(" ", query).strip()
         if not q or top_k <= 0:
             return []
+        if metadata_filter is not None:
+            if kind != "chunk":
+                raise FilterUnavailable("Metadata filters support indexed chunks only.")
+            self.validate_profile()
+            if self._index is None:
+                return []
         index = self._open()
-        if self._profile == UNICODE_PROFILE:
+        if self._profile in {UNICODE_PROFILE, TABLE_PROFILE}:
             q = unicodedata.normalize("NFC", q)
             fields = list(_UNICODE_SEARCH_FIELDS)
         else:
             fields = list(_LITERAL_SEARCH_FIELDS)
+        if self._profile == TABLE_PROFILE:
+            fields.append("header_search")
         try:
-            parsed = index.parse_query(q, fields)
+            parsed = (
+                index.parse_query(q, fields, field_boosts={"header_search": 0.3})
+                if self._profile == TABLE_PROFILE else index.parse_query(q, fields)
+            )
         except Exception:
-            if self._profile == UNICODE_PROFILE:
+            if self._profile in {UNICODE_PROFILE, TABLE_PROFILE}:
                 # Do not apply Python's \w fallback, which drops dependent
                 # marks. Use the actual analyzer and literal term queries.
                 terms = list(dict.fromkeys(_unicode_analyzer().analyze(q)))[:64]
                 if not terms:
                     return []
                 parsed = tantivy.Query.boolean_query([
-                    (tantivy.Occur.Should, tantivy.Query.term_query(index.schema, field, term))
+                    (tantivy.Occur.Should, (
+                        tantivy.Query.boost_query(tantivy.Query.term_query(index.schema, field, term), 0.3)
+                        if field == "header_search" else tantivy.Query.term_query(index.schema, field, term)
+                    ))
                     for field in fields for term in terms
                 ])
             else:
@@ -205,7 +231,7 @@ class LexicalStore:
                 if not words:
                     return []
                 parsed = index.parse_query(words, fields)
-        return self._search_hits(index, parsed, kind, top_k)
+        return self._search_hits(index, parsed, kind, top_k, metadata_filter=metadata_filter)
 
     def search_identifier_candidates(
         self, identifier: str, *, top_k: int = 10,
@@ -224,7 +250,10 @@ class LexicalStore:
 
     def _search_hits(
         self, index: tantivy.Index, parsed: tantivy.Query, kind: str | None, top_k: int,
+        *, metadata_filter: MetadataFilter | None = None,
     ) -> list[dict[str, Any]]:
+        if metadata_filter is not None:
+            return self._filtered_hits(index, parsed, top_k, metadata_filter)
         if kind is not None:
             # Exact stored-kind filter: never downgrade a chunk/page query into
             # an unfiltered query when parser syntax is unusual.
@@ -236,6 +265,75 @@ class LexicalStore:
         searcher = index.searcher()
         hits = searcher.search(parsed, top_k).hits
         return [self._project(searcher.doc(addr).to_dict(), score) for score, addr in hits]
+
+    def _filtered_hits(
+        self, index: tantivy.Index, parsed: tantivy.Query, top_k: int, metadata_filter: MetadataFilter,
+    ) -> list[dict[str, Any]]:
+        searcher = index.searcher()
+        predicates, ids = self._metadata_constraints(index, searcher, metadata_filter)
+        if ids is not None and not ids:
+            return []
+        scoped = tantivy.Query.boolean_query([
+            (tantivy.Occur.Must, parsed),
+            *((tantivy.Occur.Must, tantivy.Query.const_score_query(query, 0.0)) for query in predicates),
+        ])
+        hits = [
+            self._project(searcher.doc(address).to_dict(), score)
+            for score, address in searcher.search(scoped, top_k).hits
+        ]
+        if not all(metadata_filter.matches(hit) for hit in hits):
+            raise FilterUnavailable("The lexical index could not honor the metadata filter.")
+        return hits
+
+    def _metadata_constraints(self, index, searcher, metadata_filter: MetadataFilter):
+        def term(field: str, value: str):
+            return tantivy.Query.term_query(index.schema, field, value, index_option="basic")
+
+        predicates = [term("kind", "chunk")]
+        if metadata_filter.doc_ids:
+            predicates.append(tantivy.Query.boolean_query([
+                (tantivy.Occur.Should, term("doc_id", doc_id)) for doc_id in metadata_filter.doc_ids
+            ]))
+        allowed = tantivy.Query.boolean_query([(tantivy.Occur.Must, pred) for pred in predicates])
+        ids = None
+        if metadata_filter.requires_scan:
+            scan = searcher.search(allowed, MAX_METADATA_SCAN + 1)
+            if scan.count > MAX_METADATA_SCAN or scan.count != len(scan.hits):
+                raise FilterUnavailable("Metadata filter exceeds the scan bound; select fewer documents.")
+
+            def metadata_rows():
+                for _, address in scan.hits:
+                    row = searcher.doc(address).to_dict()
+                    yield {
+                        "id": row["id"][0], "doc_id": row["doc_id"][0],
+                        "meta": row["meta"][0] if row.get("meta") else None,
+                    }
+
+            ids = eligible_ids(metadata_rows(), metadata_filter)
+            if ids:
+                predicates.append(tantivy.Query.boolean_query([
+                    (tantivy.Occur.Should, term("id", chunk_id)) for chunk_id in ids
+                ]))
+        return predicates, ids
+
+    def metadata_scope(self, metadata_filter: MetadataFilter) -> tuple:
+        """Exact eligible IDs for locator filters; native per-doc counts otherwise."""
+        self.validate_profile()
+        index = self._index
+        if index is None:
+            return () if metadata_filter.requires_scan else tuple((doc, 0) for doc in metadata_filter.doc_ids)
+        searcher = index.searcher()
+        if metadata_filter.requires_scan:
+            _, ids = self._metadata_constraints(index, searcher, metadata_filter)
+            return tuple(ids)
+        chunks = tantivy.Query.term_query(index.schema, "kind", "chunk", index_option="basic")
+        return tuple(
+            (doc, searcher.search(tantivy.Query.boolean_query([
+                (tantivy.Occur.Must, chunks),
+                (tantivy.Occur.Must, tantivy.Query.term_query(index.schema, "doc_id", doc, index_option="basic")),
+            ]), 1).count)
+            for doc in metadata_filter.doc_ids
+        )
 
     def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
         if not ids:
@@ -256,6 +354,20 @@ class LexicalStore:
                 log.debug("get_by_ids missed %s (%s)", cid, e)
                 continue
         return [found[i] for i in ids if i in found]
+
+    def context_parents(self, doc_id: str, source: str, locator: dict) -> list[dict[str, Any]]:
+        """Read at most two exact parser-segment records; ambiguity remains visible."""
+        observed = normalize_locator(locator)
+        if observed is None or not isinstance(doc_id, str) or not doc_id or not isinstance(source, str) or not source:
+            return []
+        metadata = json.dumps({"locator": observed}, ensure_ascii=False, sort_keys=True)
+        index = self._open()
+        query = tantivy.Query.boolean_query([
+            (tantivy.Occur.Must, tantivy.Query.term_query(index.schema, field, value, index_option="basic"))
+            for field, value in (("kind", "page"), ("doc_id", doc_id), ("source", source), ("meta", metadata))
+        ])
+        searcher = index.searcher()
+        return [self._project(searcher.doc(addr).to_dict(), 0.0) for _, addr in searcher.search(query, 2).hits]
 
     def count(self) -> int:
         if self._index is None and not self.dir.exists():
