@@ -77,6 +77,14 @@ def _snapshot(file: str | Path) -> _Snapshot:
     except (OSError, ValueError):
         raise CompareError("comparison input could not be read") from None
 
+    return _decode_snapshot(path, data)
+
+
+def _decode_snapshot(path: Path, data: bytes) -> _Snapshot:
+    if path.suffix.lower() in _BINARY_FORMATS:
+        raise CompareError("comparison supports plain UTF-8 text, not binary/document containers")
+    if not isinstance(data, bytes) or len(data) > MAX_COMPARE_BYTES:
+        raise CompareError(f"comparison input exceeds {MAX_COMPARE_BYTES} bytes")
     try:
         text = data.decode("utf-8-sig", errors="strict")
     except UnicodeDecodeError:
@@ -116,7 +124,15 @@ def compare_files(old: str | Path, new: str | Path) -> dict[str, Any]:
     only newline characters and the optional UTF-8 BOM; byte-only differences
     remain visible in the SHA-256, BOM, and line-ending metadata.
     """
-    first, second = _snapshot(old), _snapshot(new)
+    return _compare_snapshots(_snapshot(old), _snapshot(new))
+
+
+def compare_captured_text(old_path: Path, old_data: bytes, new_path: Path, new_data: bytes) -> dict[str, Any]:
+    """Compare prevalidated explicitly captured bytes, without any filesystem reads."""
+    return _compare_snapshots(_decode_snapshot(old_path, old_data), _decode_snapshot(new_path, new_data))
+
+
+def _compare_snapshots(first: _Snapshot, second: _Snapshot) -> dict[str, Any]:
     identical = first.identity["sha256"] == second.identity["sha256"]
     matcher = SequenceMatcher(a=first.lines, b=second.lines, autojunk=False)
     counts = {"added": 0, "removed": 0, "hunks": 0}

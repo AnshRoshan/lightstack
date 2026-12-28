@@ -21,7 +21,7 @@ class Node {
  insertAdjacentHTML(_,s){this._html+=s}
  querySelector(s){if(s==='.bubble'){if(!this.bubble){this.bubble=new Node('bubble');bubbles.push(this.bubble)}return this.bubble} if(s==='.trace:last-of-type')return this.children.filter(x=>x.className==='trace').at(-1)||null;return null}
 }
-const map={};const bubbles=[];for(const s of ['#messages','#srcList','#mode','#status','#sysInfo','#modeDesc','#ask','#q','#send','#btnIndex','#idxLog','#idxPaths','#idxRecursive','#idxEnrich','#idxGraph','#btnCrawl','#crawlLog','#crawlUrl','#crawlDepth','#crawlMax','#citationInspector','#citationHeading','#citationDetail','#citationBack','#packetSelection','#packetToggle','#packetExport','#packetMessage','#uploadFiles','#uploadAvailability','#uploadDrop','#uploadSelected','#uploadQueue','#uploadPreview','#uploadLog','#stageUploads','#indexUploads','#metadataFilters','#filterSummary','#filterError','#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel','#sourceInventoryPicker','#sourceInventoryStatus','#refreshSourceInventory','#addInventorySource'])map[s]=new Node(s);
+const map={};const bubbles=[];for(const s of ['#messages','#srcList','#mode','#status','#sysInfo','#modeDesc','#ask','#q','#send','#btnIndex','#idxLog','#idxPaths','#idxRecursive','#idxEnrich','#idxGraph','#btnCrawl','#crawlLog','#crawlUrl','#crawlDepth','#crawlMax','#citationInspector','#citationHeading','#citationDetail','#citationBack','#packetSelection','#packetToggle','#packetExport','#packetMessage','#packetIncludeAnswer','#recordAnswerPacket','#uploadFiles','#uploadAvailability','#uploadDrop','#uploadSelected','#uploadQueue','#uploadPreview','#uploadLog','#stageUploads','#indexUploads','#metadataFilters','#filterSummary','#filterError','#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel','#sourceInventoryPicker','#sourceInventoryStatus','#refreshSourceInventory','#addInventorySource'])map[s]=new Node(s);
 for(const s of ['#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel'])map[s].value='';
 const document={body:new Node('body'),querySelector:s=>map[s]||new Node(s),querySelectorAll:()=>[],createElement:()=>new Node(),createTextNode:s=>{const n=new Node('text');n.textContent=s;return n},getElementById:()=>null};
 const storage=new Map();const localStorage={getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)};
@@ -112,6 +112,31 @@ const response=(status,contentType='application/json',body='')=>({status,ok:stat
  await map['#packetExport'].listeners.click();
  assert.equal(downloads.length,1);
  assert.ok(map['#packetMessage'].textContent.includes('could not be verified'));
+ packet.evidence[0].excerpt='é😀\u007f <img>';
+ const answerPacket={...packet,version:'lightstack-recorded-answer/v1',answer_included:true,answer_status:'included',recorded_citation_count:2,answer:'Exact answer [S1] and [S2].',notice:'Recorded terminal answer with its complete recorded citation snapshot. All recognized answer references are included; linkage is not factual verification or entailment. Recorded excerpt; original not checked. Answer and excerpts may contain sensitive content; review before sharing.'};
+ delete answerPacket.packet_digest;
+ answerPacket.packet_digest=hash(canonical(answerPacket));
+ map['#packetIncludeAnswer'].checked=true;
+ fetchImpl=async(path,opts)=>{assert.equal(path,'/api/evidence-packet');assert.deepEqual(JSON.parse(opts.body),{scope:newScope,refs:['S1','S2'],include_answer:true});return response(200,'application/json',JSON.stringify(answerPacket))};
+ await map['#packetExport'].listeners.click();
+ assert.equal(downloads.length,2);
+ assert.equal(downloads[1].name,'lightstack-answer-evidence.json');
+ assert.equal(JSON.parse(await downloads[1].blob.text()).answer,answerPacket.answer);
+ assert.equal(map['#packetIncludeAnswer'].checked,false);
+ const partial={...answerPacket,answer_included:false,answer_status:'selected_refs_incomplete',recorded_citation_count:3,notice:'Partial evidence packet: the requested recorded answer is omitted. Selected recorded excerpts only, not a complete answer. Recorded excerpt; original not checked. Document excerpts may contain sensitive content; review before sharing.'};
+ delete partial.answer;delete partial.packet_digest;partial.packet_digest=hash(canonical(partial));
+ map['#packetIncludeAnswer'].checked=true;
+ fetchImpl=async()=>response(200,'application/json',JSON.stringify(partial));
+ await map['#packetExport'].listeners.click();
+ assert.equal(downloads.length,3);
+ assert.ok(!Object.hasOwn(JSON.parse(await downloads[2].blob.text()),'answer'));
+ assert.ok(map['#packetMessage'].textContent.includes('not all recorded citations were selected'));
+ map['#recordAnswerPacket'].checked=true;map['#q'].value='record this answer';
+ fetchImpl=async(path,opts)=>{assert.equal(path,'/api/query');assert.equal(JSON.parse(opts.body).record_answer_packet,true);return response(200,'text/event-stream',event({type:'done',answer:'Recorded answer',citations:[]}))};
+ await map['#ask'].listeners.submit({preventDefault(){}});
+ assert.equal(map['#recordAnswerPacket'].checked,false);
+ fetchImpl=async(path,opts)=>{assert.equal(path,'/api/query');assert.ok(!Object.hasOwn(JSON.parse(opts.body),'record_answer_packet'));return response(200,'text/event-stream',event({type:'done',answer:'Ordinary answer',citations:[]}))};
+ await context.api.ask('ordinary');
 
  map['#idxPaths'].value='fixture.docx';
  fetchImpl=async(path)=>{assert.equal(path,'/api/index');return response(200,'application/json',JSON.stringify({ok:true,indexed:1,skipped:0,chunks:1,partial_sources:1,textless_pdf_pages:0,warnings:['Office image content not extracted <img>']}))};

@@ -171,6 +171,7 @@
       </div>
       <p id="filterError" role="status" aria-live="polite"></p>
     </details>
+    <label class="kv" style="max-width:900px;width:100%;margin:0 auto;padding:4px 24px;"><input type="checkbox" id="recordAnswerPacket"> Record this turn’s final answer for optional local packet export (expires with citation inspection).</label>
     <form id="ask">
       <textarea id="q" placeholder="Ask about your indexed corpus...  (Enter to send)"></textarea>
       <button id="send" class="primary" type="submit">Send</button>
@@ -187,9 +188,10 @@
       <section id="citationInspector" aria-labelledby="citationHeading" hidden>
         <h3 id="citationHeading" class="sec" tabindex="-1">Evidence from selected answer</h3>
         <p id="citationDetail" role="status" aria-live="polite"></p>
-        <p class="kv">Export selected recorded excerpts from this answer only. Original files and answer text are not included.</p>
+        <p class="kv">Export selected recorded excerpts from this answer only. Original files are not included; recording and including answer text are separate opt-ins.</p>
         <p id="packetSelection" class="kv">No excerpts selected.</p>
         <button id="packetToggle" type="button" disabled>Add this citation</button>
+        <label class="kv"><input id="packetIncludeAnswer" type="checkbox" disabled> Include the recorded answer (only if enabled before asking and all recorded citations selected)</label>
         <button id="packetExport" type="button" disabled>Download evidence JSON</button>
         <p id="packetMessage" role="status" aria-live="polite"></p>
         <button id="citationBack" type="button">Return to citation</button>
@@ -416,6 +418,7 @@ function updatePacketControls() {
   $('#packetToggle').disabled = !packetActive || packetBusy || !inspectedPacketRef;
   $('#packetToggle').textContent = packetRefs.has(inspectedPacketRef) ? 'Remove this citation' : 'Add this citation';
   $('#packetExport').disabled = !packetActive || packetBusy || !packetRefs.size;
+  $('#packetIncludeAnswer').disabled = !packetActive || packetBusy;
   $('#packetSelection').textContent = packetActive && packetRefs.size ?
     'Selected from this answer: ' + Array.from(packetRefs).join(', ') : 'No excerpts selected.';
 }
@@ -447,12 +450,14 @@ async function exportSelectedPacket() {
   const scope = packetScope;
   const refs = Array.from(packetRefs).sort((a,b) => Number(a.slice(1)) - Number(b.slice(1)));
   const request = citationRequest;
+  const includeAnswer = $('#packetIncludeAnswer').checked === true;
+  $('#packetIncludeAnswer').checked = false;
   packetBusy = true;
   updatePacketControls();
   $('#packetMessage').textContent = 'Preparing recorded evidence packet…';
   try {
     const response = await authorizedFetch('/api/evidence-packet', {
-      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({scope, refs}),
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({scope, refs, ...(includeAnswer ? {include_answer:true} : {})}),
     });
     if (request !== citationRequest) return;
     if (!response.ok) {
@@ -465,11 +470,25 @@ async function exportSelectedPacket() {
     if (request !== citationRequest) return;
     const expectedScope = await packetSha256('lightstack-evidence-turn/v1\0' + scope);
     const selected = Array.isArray(packet.evidence) ? packet.evidence.map(row => row.ref_id) : [];
-    if (packet.version !== 'lightstack-recorded-evidence/v1' || packet.scope_fingerprint !== expectedScope ||
+    if (packet.version !== (includeAnswer ? 'lightstack-recorded-answer/v1' : 'lightstack-recorded-evidence/v1') || packet.scope_fingerprint !== expectedScope ||
         Object.hasOwn(packet, 'scope') || JSON.stringify(selected) !== JSON.stringify(refs) ||
         typeof packet.packet_digest !== 'string' || !/^[a-f0-9]{64}$/.test(packet.packet_digest)) {
       throw new Error('Invalid packet');
     }
+    if (includeAnswer) {
+      const count = packet.recorded_citation_count;
+      if (typeof packet.answer_included !== 'boolean' || !Number.isSafeInteger(count) || count < refs.length || count > 100) throw new Error('Invalid answer packet');
+      if (packet.answer_included) {
+        if (packet.answer_status !== 'included' || count !== refs.length || typeof packet.answer !== 'string' ||
+            !packet.answer.trim() || Array.from(packet.answer).length > 8192 ||
+            new TextEncoder().encode(canonicalPacketJSON(packet.answer)).length > 32768) throw new Error('Invalid recorded answer');
+        const answerRefs = [...packet.answer.matchAll(/\[(S[0-9]+)\]/g)].map(m => m[1]);
+        if (!answerRefs.length || answerRefs.some(ref => !validCitationRef(ref) || !refs.includes(ref))) throw new Error('Unbound recorded answer');
+      } else if (Object.hasOwn(packet, 'answer') || !['answer_not_recorded','answer_over_bound','unbound_answer_references',
+        'too_many_recorded_refs','selected_refs_incomplete','packet_byte_limit'].includes(packet.answer_status)) {
+        throw new Error('Invalid omitted answer');
+      }
+    } else if (Object.hasOwn(packet, 'answer') || Object.hasOwn(packet, 'answer_included')) throw new Error('Unexpected answer payload');
     const payload = {...packet};
     delete payload.packet_digest;
     if (await packetSha256(canonicalPacketJSON(payload)) !== packet.packet_digest) throw new Error('Packet integrity mismatch');
@@ -477,14 +496,24 @@ async function exportSelectedPacket() {
     const url = URL.createObjectURL(new Blob([JSON.stringify(packet, null, 2)], {type:'application/json'}));
     const link = document.createElement('a');
     link.href = url;
-    link.download = 'lightstack-evidence.json';
+    link.download = packet.answer_included === true ? 'lightstack-answer-evidence.json' : 'lightstack-evidence.json';
     document.body.appendChild(link);
     try { link.click(); }
     finally {
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
-    $('#packetMessage').textContent = 'Downloaded local evidence JSON. Review sensitive excerpts before sharing; digest is not a signature.';
+    const omission = {
+      answer_not_recorded: 'this turn did not retain an answer',
+      answer_over_bound: 'the recorded answer exceeded retention bounds',
+      unbound_answer_references: 'answer references were not fully bound',
+      too_many_recorded_refs: 'the complete citation snapshot exceeds the packet limit',
+      selected_refs_incomplete: 'not all recorded citations were selected',
+      packet_byte_limit: 'the combined packet exceeded its byte limit',
+    };
+    $('#packetMessage').textContent = includeAnswer && packet.answer_included === false ?
+      'Downloaded a partial excerpt packet; recorded answer omitted because ' + omission[packet.answer_status] + '. Review sensitive excerpts before sharing.' :
+      'Downloaded local ' + (packet.answer_included === true ? 'recorded answer and evidence' : 'evidence') + ' JSON. Review sensitive content before sharing; digest is not a signature.';
   } catch {
     if (request === citationRequest) $('#packetMessage').textContent = 'Evidence packet could not be verified or downloaded locally.';
   } finally {
@@ -532,6 +561,7 @@ async function inspectCitation(scope, ref, trigger) {
       '\n' + citationLocation(c.locator) + '\n\nRecorded indexed excerpt from that answer (original file not checked):\n' +
       String(c.snippet || '');
     if (packetScope !== scope) {
+      $('#packetIncludeAnswer').checked = false;
       packetScope = scope;
       packetRefs.clear();
       packetRefs.add(ref);
@@ -545,6 +575,7 @@ async function inspectCitation(scope, ref, trigger) {
 }
 function closeCitation() {
   ++citationRequest;
+  $('#packetIncludeAnswer').checked = false;
   packetActive = false;
   inspectedPacketRef = null;
   updatePacketControls();
@@ -602,7 +633,7 @@ function linkCitations(bubble, citations, scope) {
 }
 
 /* ---------- ask ---------- */
-async function ask(question, metadataFilter = null) {
+async function ask(question, metadataFilter = null, recordAnswerPacket = false) {
   addMsg('user', question);
   const bubble = addMsg('assistant', '');
   renderSources([]);
@@ -615,7 +646,8 @@ async function ask(question, metadataFilter = null) {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({question, mode: $('#mode').value, session_id: SESSION, inspect_citations: true,
-                            ...(metadataFilter ? {metadata_filter: metadataFilter} : {})})
+                            ...(metadataFilter ? {metadata_filter: metadataFilter} : {}),
+                            ...(recordAnswerPacket ? {record_answer_packet:true} : {})})
     });
   }
 
@@ -841,7 +873,9 @@ $('#ask').addEventListener('submit', e => {
   try {
     const metadataFilter = readMetadataFilter();
     $('#filterError').textContent = '';
-    $('#q').value = ''; ask(q, metadataFilter);
+    const recordAnswer = $('#recordAnswerPacket').checked === true;
+    $('#recordAnswerPacket').checked = false;
+    $('#q').value = ''; return ask(q, metadataFilter, recordAnswer);
   } catch (error) {
     $('#filterError').textContent = String(error.message || 'Invalid metadata filter.');
     $('#metadataFilters').open = true;

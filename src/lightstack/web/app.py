@@ -45,12 +45,15 @@ _PUBLIC_API = frozenset({"/api/docs", "/api/modes"})
 
 
 class QueryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     question: str = Field(min_length=1, max_length=16_384)
     mode: str = Field(default="auto", max_length=32)
     top_k: int | None = Field(default=None, ge=1, le=100)
     use_cache: bool = True
     session_id: str | None = Field(default=None, max_length=128)
     inspect_citations: bool = False
+    record_answer_packet: bool = Field(default=False, strict=True)
     metadata_filter: MetadataFilter | None = None
 
 
@@ -92,6 +95,7 @@ class EvidencePacketRequest(BaseModel):
     refs: list[Annotated[str, StringConstraints(pattern=r"^S[1-9][0-9]{0,5}$", max_length=7)]] = Field(
         min_length=1, max_length=MAX_PACKET_REFS,
     )
+    include_answer: bool = Field(default=False, strict=True)
 
 
 def _loopback_ip(host: str) -> bool:
@@ -421,11 +425,15 @@ def create_app(service: LightStack | None = None) -> FastAPI:
     def query(req: QueryRequest) -> StreamingResponse:
         if req.mode.lower() not in ALL_MODES or not req.question.strip():
             raise HTTPException(422, "valid mode and nonempty question required")
+        if req.record_answer_packet and not req.inspect_citations:
+            raise HTTPException(422, "Recording an answer packet requires citation inspection.")
         if req.metadata_filter is not None and req.mode.lower() not in {"lexical", "vector", "hybrid"}:
             raise HTTPException(422, "Metadata filters require explicit lexical, vector, or hybrid mode.")
 
         def sse():
             filter_options = {"metadata_filter": req.metadata_filter} if req.metadata_filter is not None else {}
+            if req.record_answer_packet:
+                filter_options["record_answer_packet"] = True
             events = svc.stream_query(
                 req.question, mode=req.mode, top_k=req.top_k,
                 use_cache=req.use_cache, session_id=req.session_id,
@@ -477,7 +485,7 @@ def create_app(service: LightStack | None = None) -> FastAPI:
     @app.post("/api/evidence-packet")
     def evidence_packet(req: EvidencePacketRequest) -> JSONResponse:
         try:
-            packet = svc.export_evidence_packet(req.scope, req.refs)
+            packet = svc.export_evidence_packet(req.scope, req.refs, include_answer=req.include_answer)
         except ServiceBusy as e:
             raise HTTPException(409, _BUSY_ERROR) from e
         except CitationStale as e:

@@ -97,45 +97,83 @@ def query(
     no_cache: bool = typer.Option(False, "--no-cache", help="Bypass the semantic response cache"),
     receipt: bool = typer.Option(False, "--receipt", help="Retain a redacted local aggregate receipt for this turn only"),
     session: str = typer.Option(None, "--session", "-s", help="Session id: enables follow-up memory ('it', 'that' resolve)"),
+    collection_id: str | None = typer.Option(None, "--collection-id", help="Exact saved local collection ID"),
+    collection_version: int | None = typer.Option(None, "--collection-version", help="Exact current collection version"),
     show_citations: bool = typer.Option(True, "--citations/--no-citations"),
     config: Optional[Path] = typer.Option(None, "--config", "-c", hidden=True),
 ):
     """Ask a question through the selected pipeline."""
+    from .document_collections import CollectionUnavailable
+    from .errors import LightStackError
+    from .service import ServiceBusy
+
+    collection_requested = collection_id is not None or collection_version is not None
+    if collection_requested and (
+        collection_id is None or collection_version is None or session is not None
+        or mode.lower() not in {"lexical", "vector", "hybrid"}
+    ):
+        typer.echo("Collections require an exact ID and version, explicit lexical/vector/hybrid mode, and no session.", err=True)
+        raise typer.Exit(2)
     svc = _service(config)
     q = " ".join(question)
-    receipt_options = {"record_receipt": True} if receipt else {}
+    options = {"record_receipt": True} if receipt else {}
+    if collection_requested:
+        options.update(collection_id=collection_id, collection_version=collection_version)
 
-    if not stream:
-        answer = svc.query(q, mode=mode, top_k=top_k, session_id=session, use_cache=not no_cache, **receipt_options)
-        console.print(answer.text)
-        if show_citations and answer.citations:
-            _print_citations(answer.citations)
-        return
+    try:
+        if not stream:
+            answer = svc.query(q, mode=mode, top_k=top_k, session_id=session, use_cache=not no_cache, **options)
+            console.print(answer.text)
+            if show_citations and answer.citations:
+                _print_citations(answer.citations)
+            return
 
-    citations = []
-    for event in svc.stream_query(q, mode=mode, top_k=top_k, use_cache=not no_cache, session_id=session, **receipt_options):
-        etype = event["type"]
-        if etype == "start":
-            cached_note = " [yellow](cached)[/yellow]" if event.get("cached") else ""
-            console.print(
-                f"[dim]mode={event['mode']} tools={', '.join(event['tools'])}{cached_note}[/dim]"
-            )
-        elif etype == "tool_start":
-            args_preview = json.dumps(event.get("args", {}))[:120]
-            console.print(f"[cyan]→ {event['name']}[/cyan] [dim]{args_preview}[/dim]")
-        elif etype == "tool_end":
-            console.print(f"[cyan]✓ {event['name']}[/cyan] [dim]{event.get('preview', '')[:160]}[/dim]")
-        elif etype == "error":
-            console.print(f"[red]error: {event['message']}[/red]")
-        elif etype == "done":
-            text = event.get("answer", "")
-            if text:
-                console.print()
-                console.print(text)
-            citations = event.get("citations", [])
+        citations = []
+        failed = terminal = False
+        for event in svc.stream_query(q, mode=mode, top_k=top_k, use_cache=not no_cache, session_id=session, **options):
+            etype = event["type"]
+            if etype == "start":
+                cached_note = " [yellow](cached)[/yellow]" if event.get("cached") else ""
+                console.print(
+                    f"[dim]mode={event['mode']} tools={', '.join(event['tools'])}{cached_note}[/dim]"
+                )
+            elif etype == "tool_start":
+                args_preview = json.dumps(event.get("args", {}))[:120]
+                console.print(f"[cyan]→ {event['name']}[/cyan] [dim]{args_preview}[/dim]")
+            elif etype == "tool_end":
+                console.print(f"[cyan]✓ {event['name']}[/cyan] [dim]{event.get('preview', '')[:160]}[/dim]")
+            elif etype == "error":
+                failed = True
+                if collection_requested:
+                    typer.echo("Scoped collection query unavailable.", err=True)
+                elif event.get("code") == "corpus_recovery_required":
+                    typer.echo("The indexed corpus needs recovery. Use index-doctor or index-recovery-plan.", err=True)
+                else:
+                    typer.echo("Query failed. Check the local server logs.", err=True)
+            elif etype == "clarify":
+                terminal = True
+                typer.echo(str(event.get("question") or event.get("message") or "Please clarify your question."))
+            elif etype == "done":
+                terminal = True
+                if event.get("error"):
+                    if not failed:
+                        typer.echo("Query failed. Check the local server logs.", err=True)
+                    failed = True
+                text = event.get("answer", "")
+                if text and not failed:
+                    console.print()
+                    console.print(text)
+                citations = event.get("citations", [])
 
-    if show_citations and citations:
-        _print_citations(citations)
+        if failed or not terminal:
+            if not failed:
+                typer.echo("Query ended before a terminal result.", err=True)
+            raise typer.Exit(2)
+        if show_citations and citations:
+            _print_citations(citations)
+    except (LightStackError, CollectionUnavailable, ServiceBusy) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from None
 
 
 def _print_citations(citations):
@@ -278,6 +316,24 @@ def index_backup_verify_command(
     typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
 
 
+@app.command("index-backup-restore")
+def index_backup_restore_command(
+    archive: Path = typer.Argument(..., help="Verified local v1 logical ZIP"),
+    destination: Path = typer.Argument(..., help="New nonexistent local index directory"),
+    writers_stopped: bool = typer.Option(False, "--writers-stopped", help="Confirm all index writers are stopped"),
+):
+    """Restore only into a new root; never overwrite or switch the configured index."""
+    from .index_backup import BackupError
+    from .index_restore import restore_index_backup
+
+    try:
+        result = restore_index_backup(archive, destination, writers_stopped=writers_stopped)
+    except BackupError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+
+
 @app.command("retrieval-experiment")
 def retrieval_experiment_command(
     cases_file: Path = typer.Argument(..., help="Explicit local labeled experiment YAML"),
@@ -363,6 +419,69 @@ def index_recovery_plan_command(
     typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
 
 
+def _collection_output(action):
+    from .document_collections import CollectionUnavailable
+    from .service import ServiceBusy
+
+    try:
+        result = action()
+    except (CollectionUnavailable, ServiceBusy) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from None
+    typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+
+
+@app.command("sources")
+def sources_list(config: Optional[Path] = typer.Option(None, "--config", "-c", hidden=True)):
+    """List sanitized exact indexed source IDs from a ready local corpus."""
+    from .errors import LightStackError
+
+    try:
+        result = _service(config).source_inventory()
+    except LightStackError:
+        typer.echo("Indexed source inventory unavailable. Check corpus readiness.", err=True)
+        raise typer.Exit(2) from None
+    typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+
+
+@app.command("collections")
+def collections_list(config: Optional[Path] = typer.Option(None, "--config", "-c", hidden=True)):
+    """List local retrieval scope definitions and explicit stale members, not ACLs."""
+    _collection_output(lambda: _service(config).list_collections())
+
+
+@app.command("collection-create")
+def collection_create(
+    name: str = typer.Argument(...),
+    doc_ids: list[str] = typer.Option(..., "--doc-id", help="Repeat for each exact indexed document ID"),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Create one local retrieval scope definition."""
+    _collection_output(lambda: _service(config).create_collection(name, doc_ids))
+
+
+@app.command("collection-update")
+def collection_update(
+    collection_id: str = typer.Argument(...),
+    version: int = typer.Option(..., "--version", help="Exact current collection version"),
+    name: str = typer.Option(..., "--name"),
+    doc_ids: list[str] = typer.Option(..., "--doc-id", help="Complete replacement list of exact indexed IDs"),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Explicitly replace a versioned collection definition."""
+    _collection_output(lambda: _service(config).update_collection(collection_id, version, name=name, doc_ids=doc_ids))
+
+
+@app.command("collection-delete")
+def collection_delete(
+    collection_id: str = typer.Argument(...),
+    version: int = typer.Option(..., "--version", help="Exact current collection version"),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Delete only a local collection definition, never indexed documents."""
+    _collection_output(lambda: _service(config).delete_collection(collection_id, version))
+
+
 @app.command("source-reconcile")
 def source_reconcile_command(
     folder: Path = typer.Argument(..., help="Explicit local source folder to inspect"),
@@ -382,6 +501,87 @@ def source_reconcile_command(
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from None
     typer.echo(json.dumps(report.report(), ensure_ascii=True, indent=2))
+
+
+@app.command("revision-pin")
+def revision_pin_command(
+    document_id: str = typer.Argument(..., help="Exact committed indexed document ID"),
+    root: Path | None = typer.Option(None, "--root", help="Inspect this committed local index directory"),
+    writers_stopped: bool = typer.Option(False, "--writers-stopped", help="Confirm all index writers are stopped"),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Print metadata-only byte revision pin; no source copy or automatic history."""
+    from .config import load_config
+    from .errors import LightStackError
+    from .revision_compare import read_committed_revision_pin
+
+    try:
+        directory = root.absolute() if root is not None else load_config(_effective_config(config)).resolved_root()
+        pin = read_committed_revision_pin(directory, document_id, writers_stopped=writers_stopped)
+    except LightStackError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps(pin.metadata(), ensure_ascii=True, indent=2))
+
+
+@app.command("compare-pinned")
+def compare_pinned_command(
+    old: Path = typer.Argument(..., help="Explicit retained old local UTF-8 artifact"),
+    new: Path = typer.Argument(..., help="Explicit new local UTF-8 artifact"),
+    old_pin: Path = typer.Option(..., "--old-pin", help="Explicit old revision pin JSON"),
+    new_pin: Path = typer.Option(..., "--new-pin", help="Explicit new revision pin JSON"),
+):
+    """Compare exact pinned local artifacts; no index, model or historical retention."""
+    from .revision_compare import (
+        RevisionCompareError,
+        compare_pinned_revisions,
+        read_revision_pin_file,
+    )
+
+    try:
+        result = compare_pinned_revisions(
+            old, new, read_revision_pin_file(old_pin), read_revision_pin_file(new_pin),
+        )
+    except RevisionCompareError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from None
+    typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+
+
+@app.command("query-as-of")
+def query_as_of_command(
+    family_file: Path = typer.Argument(..., help="Explicit local operator-declared version family JSON"),
+    as_of: str = typer.Argument(..., help="Exact effective calendar date YYYY-MM-DD"),
+    question: list[str] = typer.Argument(...),
+    mode: str = typer.Option("lexical", "--mode", help="Explicit lexical | vector | hybrid only"),
+    top_k: int = typer.Option(8, "--top-k", min=1, max=50),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Query one exact explicitly indexed version locally; no auto/history/cache fallback."""
+    from .as_of_query import query_as_of, read_version_family_file
+    from .config import load_config
+    from .errors import LightStackError
+    from .service import LightStack
+    from .version_family import AsOfUnavailable
+
+    try:
+        if mode not in {"lexical", "vector", "hybrid"}:
+            raise AsOfUnavailable("as-of queries require explicit lexical, vector or hybrid mode")
+        family = read_version_family_file(family_file)
+        cfg = load_config(_effective_config(config)).resolve_providers()
+        if not cfg.runtime.offline:
+            raise AsOfUnavailable("as-of queries require explicit offline runtime policy")
+        root = cfg.resolved_root()
+        if root.is_symlink() or not root.is_dir():
+            raise AsOfUnavailable("as-of queries require an existing local index directory")
+        result = query_as_of(LightStack(cfg), family, as_of, " ".join(question), mode=mode, top_k=top_k)
+    except LightStackError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from None
+    except Exception:
+        typer.echo("exact as-of query unavailable", err=True)
+        raise typer.Exit(2) from None
+    typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
 
 
 @app.command("receipts")
@@ -404,6 +604,122 @@ def receipts_command(
         typer.echo("local operational receipts unavailable", err=True)
         raise typer.Exit(1) from None
     typer.echo(json.dumps({"receipts": records}, ensure_ascii=True, indent=2))
+
+
+def _job_output(action):
+    from .ingestion_jobs import JobError
+    from .publication_guard import CorpusRecoveryRequired
+
+    try:
+        result = action()
+    except (JobError, CorpusRecoveryRequired) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    except Exception:
+        typer.echo("local ingestion job unavailable", err=True)
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+
+
+def _job_metadata(config, action, *, read_only=False):
+    from .config import load_config
+    from .ingestion_jobs import IngestionJobLedger
+
+    root = load_config(_effective_config(config)).resolved_root()
+    with IngestionJobLedger(root, create=False, read_only=read_only) as ledger:
+        return action(ledger)
+
+
+def _job_service(config):
+    from .config import load_config
+    from .ingestion_jobs import JobError
+
+    root = load_config(_effective_config(config)).resolved_root()
+    if not root.is_dir():
+        raise JobError("local ingestion job directory does not exist")
+    return _service(config)
+
+
+@app.command("job-enqueue")
+def job_enqueue_command(
+    request_id: str = typer.Argument(..., help="Opaque unique request identity for idempotency"),
+    paths: list[Path] = typer.Argument(..., help="Explicit selected local files"),
+    force: bool = typer.Option(False, "--force"),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Queue exact local source receipts; no parsing, model calls or background job."""
+    _job_output(lambda: _service(config).enqueue_ingestion_job(request_id, paths, force=force))
+
+
+@app.command("job-status")
+def job_status_command(
+    job_id: str | None = typer.Argument(None),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Inspect private local job metadata without executing or reading source files."""
+    def status(ledger):
+        return {
+            "jobs": [ledger.inspect(job_id)] if job_id is not None else ledger.list_jobs(),
+            "unconfirmed_previous_owners": [row["job_id"] for row in ledger.inspect_restart()],
+            "publication_reviews_pending": ledger.inspect_publication_reviews(),
+        }
+
+    _job_output(lambda: _job_metadata(config, status, read_only=True))
+
+
+@app.command("job-run-next")
+def job_run_next_command(
+    job_id: str = typer.Argument(...),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Run exactly one explicit local file under the index writer gate."""
+    _job_output(lambda: _job_service(config).run_next_ingestion_job(job_id))
+
+
+@app.command("job-cancel")
+def job_cancel_command(
+    job_id: str = typer.Argument(...),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Stop pending files after an active file's commit boundary."""
+    _job_output(lambda: _job_metadata(config, lambda ledger: ledger.request_cancel(job_id)))
+
+
+@app.command("job-interrupt")
+def job_interrupt_command(
+    job_id: str = typer.Argument(...),
+    previous_owner_stopped: bool = typer.Option(False, "--previous-owner-stopped"),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Mark an unconfirmed previous-owner job interrupted after explicit confirmation."""
+    _job_output(lambda: _job_metadata(
+        config, lambda ledger: ledger.interrupt_stale(job_id, previous_owner_stopped=previous_owner_stopped),
+    ))
+
+
+@app.command("job-review")
+def job_review_command(
+    job_id: str = typer.Argument(...),
+    publication_reviewed: bool = typer.Option(False, "--publication-reviewed"),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Acknowledge reviewed uncertainty; does not prove or repair index readiness."""
+    _job_output(lambda: _job_metadata(
+        config, lambda ledger: ledger.acknowledge_publication_review(job_id, publication_reviewed=publication_reviewed),
+    ))
+
+
+@app.command("job-retry")
+def job_retry_command(
+    job_id: str = typer.Argument(...),
+    request_id: str = typer.Argument(..., help="New opaque idempotency identity"),
+    publication_reviewed: bool = typer.Option(False, "--publication-reviewed"),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Revalidate unfinished source receipts and queue a new linked job; never run it."""
+    _job_output(lambda: _job_service(config).retry_ingestion_job(
+        job_id, request_id, publication_reviewed=publication_reviewed,
+    ))
 
 
 @app.command()

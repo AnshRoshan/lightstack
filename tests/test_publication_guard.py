@@ -178,3 +178,56 @@ def test_asgi_recovery_error_is_actionable_and_mutation_refused(app_config, tmp_
         assert "read-only recovery plan" in index.text
         assert str(source) not in index.text
         assert not service._embeddings.mock_calls and not service._llm.mock_calls
+
+
+def test_nonstream_sdk_and_cli_recovery_are_not_success(app_config, monkeypatch):
+    from typer.testing import CliRunner
+
+    from lightstack import cli
+
+    service = LightStack(app_config)
+    service._embeddings = Mock()
+    service._llm = Mock()
+    mark_corpus_revision(service.root, ready=False)
+    with pytest.raises(CorpusRecoveryRequired):
+        service.query("query", mode="lexical")
+    monkeypatch.setattr(cli, "_service", lambda _config: service)
+    for flag in ("--stream", "--no-stream"):
+        result = CliRunner().invoke(cli.app, ["query", "query", "--mode", "lexical", flag])
+        assert result.exit_code != 0
+        assert "recover" in result.output.lower() or "incomplete" in result.output.lower()
+    assert not service._embeddings.mock_calls and not service._llm.mock_calls
+
+
+def test_nonstream_sdk_incomplete_result_is_error_but_clarification_is_returned(app_config, monkeypatch):
+    service = LightStack(app_config)
+    monkeypatch.setattr(service, "stream_query", lambda *args, **kwargs: iter([{"type": "retrieval", "count": 0}]))
+    with pytest.raises(LightStackError, match="did not complete"):
+        service.query("query", mode="lexical")
+    monkeypatch.setattr(service, "stream_query", lambda *args, **kwargs: iter([{"type": "clarify", "question": "Which year?"}]))
+    answer = service.query("query", mode="auto")
+    assert answer.text == "Which year?" and answer.citations == []
+
+
+def test_query_api_rejects_unknown_scope_fields_instead_of_broadening(app_config):
+    from fastapi.testclient import TestClient
+
+    from lightstack.web.app import create_app
+
+    service = LightStack(app_config)
+    service._llm = Mock()
+    service._embeddings = Mock()
+    with TestClient(create_app(service), base_url="http://localhost", client=("127.0.0.1", 50000)) as http:
+        response = http.post("/api/query", json={
+            "question": "fixture", "mode": "lexical", "collection_id": "unknown",
+            "collection_version": 1,
+        })
+        assert response.status_code == 422
+        assert not service._llm.mock_calls and not service._embeddings.mock_calls
+
+
+def test_fresh_vector_read_does_not_create_directory(app_config):
+    service = LightStack(app_config)
+    assert service.vector.count() == 0
+    assert service.vector.get_by_ids(["missing"]) == []
+    assert not (service.root / "vector").exists()

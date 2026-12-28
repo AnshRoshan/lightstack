@@ -275,6 +275,80 @@ class LightStack:
             load_writer_manifest(self.root)
             return self.pipeline.ingest_paths(paths, recursive=recursive, enrich=enrich, with_graph=with_graph, force=force)
 
+    def enqueue_ingestion_job(
+        self, request_id: str, paths: list[str | Path], *, force: bool = False,
+    ) -> dict[str, Any]:
+        """Capture explicit local byte intents only; never parse or invoke a model."""
+        from .ingestion.job_runner import ingestion_job_profile, select_job_sources
+        from .ingestion_jobs import IngestionJobLedger, IngestionOptions
+
+        options = IngestionOptions(force=force)
+        with self._operation():
+            profile = ingestion_job_profile(self.cfg, options)
+            sources = select_job_sources(self.root, paths)
+            with IngestionJobLedger(self.root) as ledger:
+                return ledger.enqueue(request_id, sources, profile_digest=profile, options=options)
+
+    def run_next_ingestion_job(self, job_id: str) -> dict[str, Any]:
+        """Run exactly one explicit validated file under the actual writer gate."""
+        from .ingestion.job_runner import run_next_ingestion_file
+        from .ingestion_jobs import IngestionJobLedger
+
+        with self._operation(write=True), IngestionJobLedger(self.root, create=False) as ledger:
+            return run_next_ingestion_file(self, ledger, job_id)
+
+    def ingestion_job_status(self, job_id: str | None = None) -> dict[str, Any]:
+        """Read private local job metadata, without loading providers or sources."""
+        from .ingestion_jobs import IngestionJobLedger
+
+        with IngestionJobLedger(self.root, create=False, read_only=True) as ledger:
+            return {
+                "jobs": [ledger.inspect(job_id)] if job_id is not None else ledger.list_jobs(),
+                "unconfirmed_previous_owners": [row["job_id"] for row in ledger.inspect_restart()],
+                "publication_reviews_pending": ledger.inspect_publication_reviews(),
+            }
+
+    def cancel_ingestion_job(self, job_id: str) -> dict[str, Any]:
+        from .ingestion_jobs import IngestionJobLedger
+
+        with IngestionJobLedger(self.root, create=False) as ledger:
+            return ledger.request_cancel(job_id)
+
+    def interrupt_ingestion_job(self, job_id: str, *, previous_owner_stopped: bool = False) -> dict[str, Any]:
+        from .ingestion_jobs import IngestionJobLedger
+
+        with IngestionJobLedger(self.root, create=False) as ledger:
+            return ledger.interrupt_stale(job_id, previous_owner_stopped=previous_owner_stopped)
+
+    def review_ingestion_job(self, job_id: str, *, publication_reviewed: bool = False) -> dict[str, Any]:
+        from .ingestion_jobs import IngestionJobLedger
+
+        with IngestionJobLedger(self.root, create=False) as ledger:
+            return ledger.acknowledge_publication_review(job_id, publication_reviewed=publication_reviewed)
+
+    def retry_ingestion_job(
+        self, job_id: str, request_id: str, *, publication_reviewed: bool = False,
+    ) -> dict[str, Any]:
+        """Revalidate explicitly selected original byte intents; queue a new linked job."""
+        from .ingestion.job_runner import ingestion_job_profile, select_job_sources
+        from .ingestion_jobs import IngestionJobLedger, IngestionOptions, JobStale
+
+        with self._operation(), IngestionJobLedger(self.root, create=False) as ledger:
+            parent = ledger.inspect(job_id)
+            options = IngestionOptions(**parent["options"])
+            profile = ingestion_job_profile(self.cfg, options)
+            if profile != parent["profile_digest"]:
+                raise JobStale("selected ingestion profile changed")
+            paths = [
+                row["source_path"] for row in parent["files"]
+                if row["state"] in {"failed", "interrupted", "cancelled"}
+            ]
+            sources = select_job_sources(self.root, paths)
+            return ledger.retry(
+                job_id, request_id, observed_sources=sources, profile_digest=profile,
+                publication_reviewed=publication_reviewed,
+            )
+
     def ingest_url(self, url: str, depth: int = 1, max_pages: int = 10, enrich: bool = False) -> IngestStats:
         with self._operation(write=True):
             load_writer_manifest(self.root)
@@ -450,6 +524,9 @@ class LightStack:
         inspect_citations: bool = False,
         metadata_filter: MetadataFilter | None = None,
         record_receipt: bool = False,
+        record_answer_packet: bool = False,
+        collection_id: str | None = None,
+        collection_version: int | None = None,
     ):
         """Public entry: wraps the core stream with a trace id and optional aggregate receipt."""
         import uuid
@@ -470,11 +547,30 @@ class LightStack:
             if record_receipt is True else nullcontext(None)
         )
         with self._operation(), receipt_context as receipt:
+            collection_revision = None
+            if collection_id is not None or collection_version is not None:
+                from .document_collections import CollectionUnavailable
+
+                if (
+                    collection_id is None or collection_version is None
+                    or (mode or "auto").lower() not in EVIDENCE_CACHE_MODES
+                    or metadata_filter is not None or session_id is not None
+                ):
+                    raise CollectionUnavailable(
+                        "Collections require an exact ID and version, explicit lexical/vector/hybrid mode, "
+                        "and no other metadata filter or session."
+                    )
+                # Keep this same read gate from definition selection through the
+                # entire scoped query. No separate selection/read race.
+                metadata_filter, collection_revision = self._resolve_collection_scope(collection_id, collection_version)
+                use_cache = False
             revision = ready_corpus_revision(self.root) if inspect_citations else None
             profile_seed = self._citation_profile_seed() if revision is not None else None
             recorded_route: dict[str, Any] = {}
             persisted = False
             filter_options = {"metadata_filter": metadata_filter} if metadata_filter is not None else {}
+            if collection_revision is not None:
+                filter_options["expected_filter_revision"] = collection_revision
             for event in self._stream_core(question, mode, top_k, use_cache, session_id, **filter_options):
                 if receipt is not None:
                     observe_turn_event(receipt, event)
@@ -515,7 +611,10 @@ class LightStack:
                     except (CorpusRecoveryRequired, TypeError, ValueError, OSError, AttributeError):
                         pass
                     scope = (
-                        self._citation_snapshots.publish(revision, event.get("citations"), profile_digest=profile_digest)
+                        self._citation_snapshots.publish(
+                            revision, event.get("citations"), profile_digest=profile_digest,
+                            recorded_answer=event.get("answer") if record_answer_packet is True else None,
+                        )
                         if profile_digest is not None and ready_corpus_revision(self.root) == revision else None
                     )
                     if scope is not None:
@@ -556,7 +655,9 @@ class LightStack:
                 raise CitationStale()
             return citation
 
-    def export_evidence_packet(self, scope: str, refs: list[str]) -> dict | None:
+    def export_evidence_packet(
+        self, scope: str, refs: list[str], *, include_answer: bool = False,
+    ) -> dict | None:
         """Read one current recorded citation snapshot; never read source files or run a model."""
         with self._operation():
             try:
@@ -565,7 +666,7 @@ class LightStack:
                 revision = None
             else:
                 revision = ready_corpus_revision(self.root)
-            packet = self._citation_snapshots.packet(scope, refs, revision)
+            packet = self._citation_snapshots.packet(scope, refs, revision, include_answer=include_answer)
             if packet is not None:
                 try:
                     self._publication_guard.require()
@@ -582,6 +683,61 @@ class LightStack:
         with self._operation():
             self._publication_guard.require()
             return inspect_sources(self.root)
+
+    def _collection_store(self):
+        from .document_collections import CollectionUnavailable, DocumentCollections
+
+        if not self.cfg.index.document_collections_enabled:
+            raise CollectionUnavailable("Local document collections are disabled.")
+        try:
+            self._publication_guard.require()
+        except CorpusRecoveryRequired:
+            raise CollectionUnavailable("Collections require a ready indexed corpus.") from None
+        return DocumentCollections(self.root)
+
+    def list_collections(self) -> dict[str, Any]:
+        with self._operation():
+            return self._collection_store().list()
+
+    def create_collection(self, name: str, doc_ids: list[str]) -> dict[str, Any]:
+        with self._operation(write=True):
+            return self._collection_store().create(name, doc_ids)
+
+    def update_collection(
+        self, collection_id: str, expected_version: int, *, name: str, doc_ids: list[str],
+    ) -> dict[str, Any]:
+        with self._operation(write=True):
+            return self._collection_store().update(collection_id, expected_version, name=name, doc_ids=doc_ids)
+
+    def delete_collection(self, collection_id: str, expected_version: int) -> dict[str, Any]:
+        """Delete only the local collection definition, not any indexed document."""
+        with self._operation(write=True):
+            return self._collection_store().delete(collection_id, expected_version)
+
+    def _resolve_collection_scope(self, collection_id: str, expected_version: int) -> tuple[MetadataFilter, str]:
+        """Resolve a versioned scope and revalidate native membership under a held read gate."""
+        from .document_collections import CollectionUnavailable
+        from .source_inventory import inspect_sources
+
+        store = self._collection_store()
+        revision = ready_corpus_revision(self.root)
+        if revision is None:
+            raise CollectionUnavailable("Collections require a ready indexed corpus.")
+        try:
+            metadata = store.select(collection_id, expected_version)
+            declared = {row["doc_id"]: row["declared_chunks"] for row in inspect_sources(self.root)["sources"]}
+            if not set(metadata.doc_ids) <= declared.keys():
+                raise CollectionUnavailable("Collection contains missing indexed document IDs.")
+            expected = tuple((doc_id, declared[doc_id]) for doc_id in metadata.doc_ids)
+            if self.lexical.metadata_scope(metadata) != expected or self.vector.metadata_scope(metadata) != expected:
+                raise CollectionUnavailable("Collection index membership does not match the committed manifest.")
+            if ready_corpus_revision(self.root) != revision:
+                raise CollectionUnavailable("Indexed sources changed; refresh before querying the collection.")
+        except CollectionUnavailable:
+            raise
+        except Exception:
+            raise CollectionUnavailable("Collection index membership could not be verified.") from None
+        return metadata, revision
 
     def _persist_trace(self, trace_id: str, question: str, events: list[dict]) -> None:
         import json as _json
@@ -611,6 +767,7 @@ class LightStack:
         session_id: str | None = None,
         *,
         metadata_filter: MetadataFilter | None = None,
+        expected_filter_revision: str | None = None,
     ):
         mode = (mode or "auto").lower()
         if mode not in ALL_MODES:
@@ -627,6 +784,10 @@ class LightStack:
             if filter_revision is None:
                 yield {"type": "error", "code": "metadata_filter_unavailable",
                        "message": "Metadata filters require a ready indexed corpus."}
+                return
+            if expected_filter_revision is not None and filter_revision != expected_filter_revision:
+                yield {"type": "error", "code": "metadata_filter_unavailable",
+                       "message": "The selected collection corpus changed."}
                 return
             # A scoped turn must not receive or persist another document's
             # conversational context, or reuse any shared answer/evidence cache.
@@ -1382,6 +1543,8 @@ class LightStack:
         *, use_cache: bool = True,
         metadata_filter: MetadataFilter | None = None,
         record_receipt: bool = False,
+        collection_id: str | None = None,
+        collection_version: int | None = None,
     ) -> Answer:
         from .types import Answer, Citation
 
@@ -1390,11 +1553,43 @@ class LightStack:
         options: dict[str, Any] = {"metadata_filter": metadata_filter} if metadata_filter is not None else {}
         if record_receipt is True:
             options["record_receipt"] = True
-        for event in self.stream_query(question, mode=mode, top_k=top_k, session_id=session_id, use_cache=use_cache, **options):
-            if event["type"] == "done":
-                answer_text = event.get("answer", "")
-                citations = [Citation(**c) for c in event.get("citations", [])]
-                steps = event.get("steps", [])
+        collection_requested = collection_id is not None or collection_version is not None
+        if collection_requested:
+            options.update(collection_id=collection_id, collection_version=collection_version)
+        events = self.stream_query(question, mode=mode, top_k=top_k, session_id=session_id, use_cache=use_cache, **options)
+        terminal = failed = False
+        error_code = None
+        try:
+            for event in events:
+                kind = event["type"]
+                if kind == "error" or (kind == "done" and event.get("error")):
+                    failed = True
+                    error_code = event.get("error_code") or event.get("code") or error_code
+                if kind == "done":
+                    terminal = True
+                    answer_text = event.get("answer", "")
+                    citations = [Citation(**c) for c in event.get("citations", [])]
+                    steps = event.get("steps", [])
+                elif kind == "clarify":
+                    terminal = True
+                    answer_text = str(event.get("question") or event.get("message") or "Please clarify your question.")
+                    citations, steps = [], []
+        finally:
+            close = getattr(events, "close", None)
+            if callable(close):
+                close()
+        if failed or not terminal:
+            if collection_requested:
+                from .document_collections import CollectionUnavailable
+
+                raise CollectionUnavailable("Scoped collection query unavailable.")
+            if error_code == CorpusRecoveryRequired.code:
+                raise CorpusRecoveryRequired()
+            if error_code == PromptBudgetError.code:
+                raise PromptBudgetError()
+            if error_code == "metadata_filter_unavailable":
+                raise FilterUnavailable("Metadata-filtered retrieval unavailable.")
+            raise LightStackError("Query did not complete normally. Check the local server logs.")
         return Answer(text=answer_text, citations=citations, steps=steps)
 
     def status(self) -> dict[str, Any]:
