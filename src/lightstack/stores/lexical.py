@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import shutil
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import tantivy
@@ -17,12 +18,14 @@ log = get_logger("lightstack.lexical")
 
 _SCHEMA_FIELDS = ("id", "kind", "doc_id", "title", "body", "source", "meta")
 _BAD_QUERY_CHARS = re.compile(r'[\[\]{}()^"~*?:\\/&|!+-]')
+_IDENTIFIER = re.compile(r"([a-zA-Z]{2,12})-([0-9]{1,12})")
 
 
 class LexicalStore:
     def __init__(self, root: Path):
         self.dir = Path(root) / "lexical"
         self._index: tantivy.Index | None = None
+        self._open_lock = Lock()
 
     def _schema(self) -> tantivy.Schema:
         b = tantivy.SchemaBuilder()
@@ -36,18 +39,25 @@ class LexicalStore:
         return b.build()
 
     def _open(self) -> tantivy.Index:
-        if self._index is not None:
-            return self._index
-        if self.dir.exists() and tantivy.Index.exists(str(self.dir)):
-            try:
-                self._index = tantivy.Index.open(str(self.dir))
+        existing = self._index
+        if existing is not None:
+            return existing
+        # Parallel readers must never observe a newly created index before its
+        # initialization commit. Mutations still require the caller's write gate.
+        with self._open_lock:
+            if self._index is not None:
                 return self._index
-            except Exception as e:
-                raise StoreError(f"corrupt lexical index at {self.dir}; run `lightstack reset` ({e})") from e
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self._index = tantivy.Index(self._schema(), path=str(self.dir))
-        self._index.writer().commit()
-        return self._index
+            if self.dir.exists() and tantivy.Index.exists(str(self.dir)):
+                try:
+                    index = tantivy.Index.open(str(self.dir))
+                except Exception as e:
+                    raise StoreError(f"corrupt lexical index at {self.dir}; run `lightstack reset` ({e})") from e
+            else:
+                self.dir.mkdir(parents=True, exist_ok=True)
+                index = tantivy.Index(self._schema(), path=str(self.dir))
+                index.writer().commit()
+            self._index = index
+            return index
 
     def add(self, docs: list[dict[str, Any]]) -> None:
         """Each doc: id, kind(page|chunk), doc_id, title, body, source, meta(json str)."""
@@ -99,7 +109,6 @@ class LexicalStore:
         if not q or top_k <= 0:
             return []
         index = self._open()
-        searcher = index.searcher()
         try:
             parsed = index.parse_query(q, ["title", "body"])
         except Exception:
@@ -107,6 +116,26 @@ class LexicalStore:
             if not words:
                 return []
             parsed = index.parse_query(words, ["title", "body"])
+        return self._search_hits(index, parsed, kind, top_k)
+
+    def search_identifier_candidates(
+        self, identifier: str, *, top_k: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Read chunk candidates with adjacent identifier tokens; callers check literal spelling."""
+        match = _IDENTIFIER.fullmatch(identifier)
+        if match is None or top_k <= 0:
+            return []
+        index = self._open()
+        terms = [term.lower() for term in match.groups()]
+        parsed = tantivy.Query.boolean_query([
+            (tantivy.Occur.Should, tantivy.Query.phrase_query(index.schema, field, terms))
+            for field in ("title", "body")
+        ])
+        return self._search_hits(index, parsed, "chunk", top_k)
+
+    def _search_hits(
+        self, index: tantivy.Index, parsed: tantivy.Query, kind: str | None, top_k: int,
+    ) -> list[dict[str, Any]]:
         if kind is not None:
             # Exact stored-kind filter: never downgrade a chunk/page query into
             # an unfiltered query when parser syntax is unusual.
@@ -115,6 +144,7 @@ class LexicalStore:
                 (tantivy.Occur.Must, parsed),
                 (tantivy.Occur.Must, kind_query),
             ])
+        searcher = index.searcher()
         hits = searcher.search(parsed, top_k).hits
         return [self._project(searcher.doc(addr).to_dict(), score) for score, addr in hits]
 
@@ -144,6 +174,7 @@ class LexicalStore:
         return self._open().searcher().num_docs
 
     def clear(self) -> None:
-        self._index = None
-        if self.dir.exists():
-            shutil.rmtree(self.dir, ignore_errors=True)
+        with self._open_lock:
+            self._index = None
+            if self.dir.exists():
+                shutil.rmtree(self.dir, ignore_errors=True)

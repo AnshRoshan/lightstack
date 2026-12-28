@@ -61,33 +61,50 @@ def decomposed_search(
     reranker=None,
     workers: int = 3,
     *,
+    parallel_hybrid: bool = False,
     on_degraded: Callable[[], None] | None = None,
 ) -> tuple[list[str], list[RetrievedItem]]:
-    """Returns (sub_queries_used, fused_items)."""
+    """Returns (sub_queries_used, fused_items), with one bounded layer of concurrency."""
     sub_queries = decompose(llm, question)
+    parallel_legs = parallel_hybrid and len(sub_queries) == 1
 
-    def run_one(sub: str) -> tuple[str, list[RetrievedItem] | None]:
+    def run_one(sub: str) -> tuple[str, list[RetrievedItem] | None, bool]:
+        degraded = False
+
+        def mark_probe_degraded() -> None:
+            nonlocal degraded
+            degraded = True
+
         try:
-            return sub, hybrid_search(
-                embeddings, vector_store, lexical_store, sub, top_k=top_k * 2, on_degraded=on_degraded,
+            items = hybrid_search(
+                embeddings, vector_store, lexical_store, sub, top_k=top_k * 2,
+                parallel=parallel_legs, on_degraded=mark_probe_degraded,
             )
+            return sub, items, degraded
         except Exception:
             log.warning("one decomposed retrieval probe failed")
-            return sub, None
+            return sub, None, True
 
     if len(sub_queries) == 1:
         results = [run_one(sub_queries[0])]
     else:
         with ThreadPoolExecutor(max_workers=min(workers, len(sub_queries))) as pool:
             results = list(pool.map(run_one, sub_queries))
-    successful = [(sub, items) for sub, items in results if items is not None]
+    successful = [(sub, items) for sub, items, _ in results if items is not None]
     if not successful:
         raise ToolError("all decomposed retrieval probes failed")
-    if len(successful) != len(results) and on_degraded is not None:
-        on_degraded()
+    degraded = any(probe_degraded for _, _, probe_degraded in results)
+
+    def mark_rerank_degraded() -> None:
+        nonlocal degraded
+        degraded = True
+
     ranklists = [items for _, items in successful]
     merged = ranklists[0] if len(ranklists) == 1 else rrf(ranklists)
-    return [sub for sub, _ in successful], rerank_or_original(reranker, question, merged)[:top_k]
+    ranked = rerank_or_original(reranker, question, merged, on_degraded=mark_rerank_degraded)
+    if degraded and on_degraded is not None:
+        on_degraded()
+    return [sub for sub, _ in successful], ranked[:top_k]
 
 
 def format_decomposed(sub_queries: list[str], items: list[RetrievedItem], register) -> str:

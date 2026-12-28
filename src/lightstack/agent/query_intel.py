@@ -1,8 +1,8 @@
 """Query understanding + adaptive strategy routing (spec §7).
 
-One cheap LLM call produces a structured query-understanding object that
-selects the minimum sufficient retrieval strategy. Falls back to deterministic
-heuristics whenever the LLM is unavailable or returns garbage.
+An optional exact rule can avoid the classifier call for standalone greetings
+and identifiers. Other queries use the same structured LLM classification with
+a deterministic fallback.
 """
 
 from __future__ import annotations
@@ -48,6 +48,47 @@ REGISTERED_DATABASES: {databases}"""
 _AGGREGATE_RE = re.compile(r"\b(how many|total|sum|average|count|revenue|profit|number of)\b", re.I)
 _COMPARE_RE = re.compile(r"\b(compare|versus|\bvs\b|difference between|which changed)\b", re.I)
 _EXACT_RE = re.compile(r"(error code|[A-Z]{2,}-\d+|\bsku\b|section \d+|\bcite\b)", re.I)
+_FAST_GREETING = re.compile(
+    r"(?:hi|hello|hey|good morning|good evening|thanks|thank you)[.!]?", re.IGNORECASE,
+)
+_IDENTIFIER = r"[A-Z]{2,12}-[0-9]{1,12}"
+_ID_PREFIX = r"(?:(?i:error(?: code)?|code|sku) )?"
+_FAST_IDENTIFIER = re.compile(
+    rf"(?:(?:(?i:find|lookup|look up|explain|what is) )?"
+    rf"{_ID_PREFIX}(?P<direct>{_IDENTIFIER})"
+    rf"|(?i:what does) {_ID_PREFIX}(?P<meaning>{_IDENTIFIER}) (?i:mean))[?.!]?",
+)
+
+
+def fast_classify(question: str, cfg: AgentConfig | None = None) -> dict | None:
+    """Opt-in, no-probe routing only for a deliberately tiny exact grammar.
+
+    Callers with session-history rewrites must use the original question and
+    skip this optimization when disambiguation is still needed. Factual
+    matches always route to corpus retrieval, never a closed-book answer.
+    """
+    if cfg is None or not cfg.fast_routing or not cfg.query_intelligence:
+        return None
+    if not isinstance(question, str) or len(question) > 128:
+        return None
+    q = question.strip()
+    k = max(1, min(50, cfg.top_k))
+    if _FAST_GREETING.fullmatch(q):
+        out = _pkg("conversational", "simple", "hybrid", k)
+    elif match := _FAST_IDENTIFIER.fullmatch(q):
+        out = _pkg("factual", "simple", "lexical", k)
+        out["exact_identifier"] = match.group("direct") or match.group("meaning")
+    else:
+        return None
+    return {**out, "routing_source": "fast_rule"}
+
+
+def matches_exact_identifier(identifier: str, text: str) -> bool:
+    """Reject partial identifiers in lexical candidates (e.g. ERR-42 vs ERR-420)."""
+    if not identifier:
+        return False
+    pattern = rf"(?<![\w-])(?ai:{re.escape(identifier)})(?![\w-])"
+    return re.search(pattern, text) is not None
 
 
 def _heuristic(question: str, has_databases: bool) -> dict:
@@ -95,8 +136,14 @@ def classify(
     question: str,
     databases: list[str] | None = None,
     cfg: AgentConfig | None = None,
+    *,
+    allow_fast: bool = True,
 ) -> dict:
-    """Structured query understanding. Never raises."""
+    """Structured query understanding; optional exact-rule classifier."""
+    if allow_fast:
+        fast = fast_classify(question, cfg)
+        if fast is not None:
+            return fast
     out = _heuristic(question, bool(databases))
     if llm is None:
         return out

@@ -18,6 +18,7 @@ def _svc(tmp_path: Path) -> LightStack:
     cfg.graph.backend = "sqlite"
     cfg.agent.query_intelligence = False
     cfg.generation.verify_answers = False
+    cfg.rerank.provider = "none"  # keep the offline cache roundtrip non-degraded
     svc = LightStack(cfg)
     svc._embeddings = FakeEmbeddings()
     svc._llm = FakeLLM([{"content": "Synthesized answer [S1]."}])

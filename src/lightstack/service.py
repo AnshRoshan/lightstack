@@ -13,13 +13,19 @@ from typing import Any
 
 from .agent.runner import AgentRunner
 from .agent.tools import ToolContext
-from .cache import corpus_cache_revision, mark_corpus_revision
+from .cache import (
+    RetrievalEvidenceCache,
+    corpus_cache_revision,
+    mark_corpus_revision,
+    ready_corpus_revision,
+)
 from .config import AppConfig, load_config
 from .errors import ConfigError, LightStackError
 from .pipeline import (
     IngestionPipeline,
     IngestStats,
     assert_embedding_profile,
+    embedding_profile,
     graph_snapshot_stale,
     known_partial_extraction,
 )
@@ -31,7 +37,7 @@ from .stores.graph.base import GraphStore
 from .stores.lexical import LexicalStore
 from .stores.sql_catalog import SQLCatalog
 from .stores.vector import VectorStore
-from .types import Answer
+from .types import Answer, RetrievedItem
 from .utils import get_logger
 
 log = get_logger("lightstack.service")
@@ -53,6 +59,7 @@ def _package_version() -> str:
 
 AGENTIC_MODES = {"auto", "agentic", "sql"}
 DIRECT_MODES = {"vector", "lexical", "hybrid", "graph", "global"}
+EVIDENCE_CACHE_MODES = {"vector", "lexical", "hybrid"}
 ALL_MODES = AGENTIC_MODES | DIRECT_MODES
 
 _VERDICT_BASE = {"correct": 0.85, "ambiguous": 0.6, "incorrect": 0.3}
@@ -146,6 +153,7 @@ class LightStack:
         self._sql: SQLCatalog | None = None
         self._pipeline: IngestionPipeline | None = None
         self._cache = None
+        self._evidence_cache: RetrievalEvidenceCache | None = None
         self._memory = None
         self._recall = None
 
@@ -276,6 +284,7 @@ class LightStack:
             max_hops=self.cfg.graph.max_hops,
             max_steps=self.cfg.agent.max_steps,
             strip_refinement=self.cfg.agent.strip_refinement,
+            parallel_hybrid=self.cfg.agent.parallel_hybrid,
         )
 
     @property
@@ -311,6 +320,32 @@ class LightStack:
             sort_keys=True, separators=(",", ":"),
         )
         return f"v4:{mode}:{hashlib.sha256(payload.encode()).hexdigest()}"
+
+    def _get_evidence_cache(self) -> RetrievalEvidenceCache:
+        with self._components_lock:
+            if self._evidence_cache is None:
+                self._evidence_cache = RetrievalEvidenceCache(
+                    self.cfg.cache.evidence_max_entries, self.cfg.cache.evidence_max_bytes,
+                )
+            return self._evidence_cache
+
+    def _evidence_key(
+        self, question: str, mode: str, top_k: int | None, *, expected_revision: str | None = None,
+    ) -> str | None:
+        revision = ready_corpus_revision(self.root)
+        k = top_k or self.cfg.agent.top_k
+        if (
+            not self.cfg.cache.evidence_enabled or revision is None
+            or (expected_revision is not None and revision != expected_revision)
+            or k <= 0 or not question.strip()
+        ):
+            return None
+        settings = self.cfg.model_dump(mode="json", include={"mode", "embedding", "rerank", "chunking"})
+        settings["parallel_hybrid"] = self.cfg.agent.parallel_hybrid if mode == "hybrid" else False
+        if mode in {"vector", "hybrid"}:
+            settings["embedding_profile"] = embedding_profile(self.cfg, self.embeddings)
+        payload = json.dumps([1, revision, question, mode, k, settings], sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode()).hexdigest()
 
     @property
     def memory(self):
@@ -413,10 +448,17 @@ class LightStack:
             }
 
         # ---- adaptive query intelligence (mode=auto only) ----
+        exact_identifier = None
         if mode == "auto" and self.cfg.agent.query_intelligence:
-            from .agent.query_intel import classify, resolve_route
+            from .agent.query_intel import classify, fast_classify, resolve_route
 
-            classification = classify(self.llm, search_query, list(self.cfg.databases), self.cfg.agent)
+            classification = fast_classify(question, self.cfg.agent) if not history else None
+            if classification is None:
+                classification = classify(
+                    self.llm, search_query, list(self.cfg.databases), self.cfg.agent, allow_fast=False,
+                )
+            else:
+                exact_identifier = classification.get("exact_identifier")
             route, routed_k = resolve_route(classification, requested_mode=None, default_top_k=top_k or self.cfg.agent.top_k)
             yield {"type": "route", "route": route, "classification": classification}
             if classification.get("needs_clarification") and classification.get("clarifying_question"):
@@ -441,13 +483,20 @@ class LightStack:
                     yield event
                 return
             mode = route
+            if exact_identifier is not None:
+                search_query = exact_identifier
 
-        cache_requested = use_cache and self.cfg.cache.enabled and session_id is None and mode != "sql"
+        stateless_cache = use_cache and session_id is None and exact_identifier is None
+        evidence_requested = stateless_cache and self.cfg.cache.evidence_enabled and mode in EVIDENCE_CACHE_MODES
+        evidence_revision = ready_corpus_revision(self.root) if evidence_requested else None
+        cache_requested = (
+            stateless_cache and self.cfg.cache.enabled and mode != "sql" and not evidence_requested
+        )
         embedding_allowed = True
         if (
             mode in {"vector", "hybrid", "auto", "agentic"}
             or cache_requested
-            or (session_id and self.cfg.agent.recall_enabled)
+            or (exact_identifier is None and session_id and self.cfg.agent.recall_enabled)
         ):
             try:
                 assert_embedding_profile(self.root, self.cfg, self.embeddings)
@@ -476,8 +525,33 @@ class LightStack:
 
         ctx = None
         pending_done: dict[str, Any] | None = None
+        evidence_key = (
+            self._evidence_key(search_query, mode, top_k, expected_revision=evidence_revision)
+            if evidence_revision is not None else None
+        )
+        evidence_cache = self._get_evidence_cache() if evidence_key is not None else None
+        snapshot: bytes | None = None
+
+        def read_evidence() -> list[RetrievedItem] | None:
+            if evidence_cache is None or evidence_key is None:
+                return None
+            items = evidence_cache.lookup(evidence_key)
+            if items and self._evidence_key(search_query, mode, top_k) == evidence_key:
+                return items
+            return None
+
+        def capture_evidence(items: list[RetrievedItem]) -> None:
+            nonlocal snapshot
+            if evidence_cache is not None and evidence_key is not None:
+                snapshot = evidence_cache.snapshot(evidence_key, items)
+
         if mode in DIRECT_MODES:
-            for event in self._stream_direct(question, mode, top_k, search_query, history):
+            options: dict[str, Any] = {}
+            if evidence_cache is not None:
+                options.update(read_evidence=read_evidence, capture_evidence=capture_evidence)
+            if exact_identifier is not None:
+                options["exact_identifier"] = exact_identifier
+            for event in self._stream_direct(question, mode, top_k, search_query, history, **options):
                 if event["type"] == "done":
                     pending_done = event
                     continue
@@ -555,11 +629,20 @@ class LightStack:
             yield {"type": "answer", "delta": pending_done["answer"]}
         steps = pending_done.get("steps") or []
         dynamic_evidence = any(step.get("tool") in {"describe_database", "sql_query", "fetch_url", "recall_memory"} for step in steps)
-        if (
-            cache is not None and not dynamic_evidence
+        complete_answer = (
+            not dynamic_evidence
             and not (pending_done.get("retrieval_degraded") or (ctx and ctx.retrieval_degraded))
             and not (pending_done.get("error") or pending_done.get("abstained"))
-            and pending_done.get("answer")
+            and bool(pending_done.get("answer"))
+        )
+        if (
+            evidence_cache is not None and evidence_key is not None and snapshot is not None
+            and complete_answer and pending_done["answer"].strip() and pending_done.get("citations")
+            and self._evidence_key(search_query, mode, top_k) == evidence_key
+        ):
+            evidence_cache.store(evidence_key, snapshot)
+        if (
+            cache is not None and complete_answer
             and self._cache_mode(mode, top_k) == cache_mode
         ):
             cache.store(
@@ -591,21 +674,44 @@ class LightStack:
     def _retrieve_direct(
         self, question: str, mode: str, top_k: int | None,
         on_degraded: Callable[[], None] | None = None,
+        *, exact_identifier: str | None = None,
     ):
         from .graphrag.search import global_search, local_search
-        from .retrieval.lexical_rag import search_chunks
+        from .retrieval.lexical_rag import search_chunks, search_identifier_candidates
         from .retrieval.vector_rag import hybrid_search, semantic_search
 
         k = top_k or self.cfg.agent.top_k
         extra_context: list[str] = []
         if mode == "vector":
-            return semantic_search(self.embeddings, self.vector, question, k, reranker=self._direct_reranker()), extra_context
+            return semantic_search(
+                self.embeddings, self.vector, question, k,
+                reranker=self._direct_reranker(), on_degraded=on_degraded,
+            ), extra_context
         if mode == "lexical":
-            return search_chunks(self.lexical, question, k, reranker=self._direct_reranker()), extra_context
+            if exact_identifier is not None:
+                from .agent.query_intel import matches_exact_identifier
+
+                if k <= 0:
+                    return [], extra_context
+                # Tantivy token phrases can miss punctuation differences. Check
+                # literal spelling before selecting the final k, without reranking.
+                shortlist = search_identifier_candidates(
+                    self.lexical, exact_identifier, top_k=min(max(k * 4, 20), 200),
+                )
+                matched = [
+                    item for item in shortlist
+                    if matches_exact_identifier(exact_identifier, item.text)
+                    or matches_exact_identifier(exact_identifier, item.title)
+                ]
+                return matched[:k], extra_context
+            return search_chunks(
+                self.lexical, question, k, reranker=self._direct_reranker(), on_degraded=on_degraded,
+            ), extra_context
         if mode == "hybrid":
             return hybrid_search(
                 self.embeddings, self.vector, self.lexical, question, k,
                 reranker=self._direct_reranker(), on_degraded=on_degraded,
+                parallel=self.cfg.agent.parallel_hybrid,
             ), extra_context
         if mode in {"graph", "global"}:
             graph = None if self._graph_is_stale() else self.graph
@@ -630,6 +736,10 @@ class LightStack:
         top_k: int | None,
         search_query: str | None = None,
         history: list[dict] | None = None,
+        *,
+        read_evidence: Callable[[], list[RetrievedItem] | None] | None = None,
+        capture_evidence: Callable[[list[RetrievedItem]], None] | None = None,
+        exact_identifier: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         from .agent.tools import ToolContext
 
@@ -652,7 +762,19 @@ class LightStack:
             degraded = True
 
         try:
-            items, extra_context = self._retrieve_direct(search_query or question, mode, top_k, mark_degraded)
+            cached_items = read_evidence() if read_evidence is not None else None
+            if cached_items is None:
+                exact = {"exact_identifier": exact_identifier} if exact_identifier is not None else {}
+                items, extra_context = self._retrieve_direct(
+                    search_query or question, mode, top_k, mark_degraded, **exact,
+                )
+                if (
+                    capture_evidence is not None and not (degraded or extra_context)
+                    and all(item.origin in {"chunk", "page", "lexical", "vector", "hybrid"} for item in items)
+                ):
+                    capture_evidence(items)
+            else:
+                items, extra_context = cached_items, []
         except Exception:
             log.exception("direct retrieval failed")
             reason = "Retrieval did not complete."
@@ -665,14 +787,14 @@ class LightStack:
         citations = list(registry.citations.values())
 
         verdict = None
-        if self.cfg.agent.evidence_grading:
+        if self.cfg.agent.evidence_grading and (items or exact_identifier is None):
             try:
                 from .retrieval.evaluator import EvidenceGrader
 
                 grader = EvidenceGrader(
                     grader=self.cfg.agent.evidence_grader,
                     llm=self.llm,
-                    reranker=self._direct_reranker(),
+                    reranker=None if exact_identifier is not None else self._direct_reranker(),
                 )
                 verdict = grader.grade(search_query or question, items)["action"]
             except Exception:
@@ -684,9 +806,10 @@ class LightStack:
             "sub_queries": [],
             "verdict": verdict,
             **({"degraded": True} if degraded else {}),
+            **({"evidence_cached": True} if cached_items is not None else {}),
         }
 
-        if not citations and self.cfg.generation.verify_answers:
+        if not citations and (self.cfg.generation.verify_answers or exact_identifier is not None):
             yield {
                 "type": "done", "answer": "I couldn't find enough indexed evidence to answer.",
                 "citations": [], "steps": [], "error": None, "abstained": True, "confidence": 0.05,
@@ -738,7 +861,7 @@ class LightStack:
         else:
             answer_text, citations, abstained = ground_answer(
                 result.content or "", citations,
-                require_citation=self.cfg.generation.verify_answers,
+                require_citation=self.cfg.generation.verify_answers or exact_identifier is not None,
             )
         steps = [{"step": 1, "tool": f"{mode}_retrieval", "args": {"top_k": top_k or self.cfg.agent.top_k}}]
         yield {
@@ -828,6 +951,8 @@ class LightStack:
             invalidated.touch()
         if self._cache is not None:
             self._cache.clear()
+        if self._evidence_cache is not None:
+            self._evidence_cache.clear()
         if self._memory is not None:
             self._memory.clear()
         if self._recall is not None:

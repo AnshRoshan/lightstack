@@ -45,11 +45,16 @@ agent:
   top_k: 8
   evidence_grading: true    # CRAG-style quality gate after each retrieval tool
   evidence_grader: heuristic # heuristic (free) | llm (one extra LLM call per retrieval)
+  fast_routing: false       # skip LLM classification only for narrowly recognized questions
+  parallel_hybrid: false    # overlap dense and lexical hybrid retrieval
 
 cache:
   enabled: true             # semantic response cache for near-duplicate questions
   threshold: 0.95           # similarity needed to serve a cached answer
   fuzzy_threshold: 0.98     # stricter threshold when the question sounds uncertain
+  evidence_enabled: false   # for stateless lexical/vector/hybrid, cache evidence instead of answers
+  evidence_max_entries: 64  # per-process retrieval evidence LRU
+  evidence_max_bytes: 4194304 # total serialized evidence and cache-key bytes
 
 databases: {}
   # Named SQLAlchemy URLs exposed to the agent as text-to-SQL tools (read-only):

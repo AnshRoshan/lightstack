@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
+from threading import BoundedSemaphore
 
 import numpy as np
 
@@ -16,6 +18,25 @@ from ..utils import get_logger
 from .lexical_rag import search_chunks
 
 log = get_logger("lightstack.vector_rag")
+
+_SPARSE_WORKERS = 4
+_sparse_pool = ThreadPoolExecutor(max_workers=_SPARSE_WORKERS, thread_name_prefix="lightstack-bm25")
+_sparse_slots = BoundedSemaphore(_SPARSE_WORKERS)
+
+
+def _submit_sparse(lexical_store, query: str, limit: int) -> Future[list[RetrievedItem]] | None:
+    # The pool's queue is otherwise unbounded. Under load, don't enqueue more
+    # work or wait for a slot: preserve the original serial execution path.
+    slots = _sparse_slots
+    if not slots.acquire(blocking=False):
+        return None
+    try:
+        future = _sparse_pool.submit(search_chunks, lexical_store, query, top_k=limit)
+    except RuntimeError:
+        slots.release()
+        return None
+    future.add_done_callback(lambda _: slots.release())
+    return future
 
 
 def _dense_items(embeddings, vector_store, query: str, limit: int) -> list[RetrievedItem]:
@@ -36,13 +57,19 @@ def _dense_items(embeddings, vector_store, query: str, limit: int) -> list[Retri
 
 
 def semantic_search(
-    embeddings, vector_store, query: str, top_k: int = 10, reranker=None
+    embeddings,
+    vector_store,
+    query: str,
+    top_k: int = 10,
+    reranker=None,
+    *,
+    on_degraded: Callable[[], None] | None = None,
 ) -> list[RetrievedItem]:
     if top_k <= 0 or not query.strip():
         return []
     limit = max(top_k * 2, 20) if reranker is not None else top_k
     items = _dense_items(embeddings, vector_store, query, limit)
-    return rerank_or_original(reranker, query, items)[:top_k]
+    return rerank_or_original(reranker, query, items, on_degraded=on_degraded)[:top_k]
 
 
 def _rank_key(item: RetrievedItem) -> tuple[str, ...]:
@@ -119,11 +146,14 @@ def hybrid_search(
     top_k: int = 10,
     reranker=None,
     *,
+    parallel: bool = False,
     on_degraded: Callable[[], None] | None = None,
 ) -> list[RetrievedItem]:
+    """Search both stores, optionally overlapping a thread-safe lexical read with dense search."""
     if top_k <= 0 or not query.strip():
         return []
     limit = top_k * 3
+    sparse_future = _submit_sparse(lexical_store, query, limit) if parallel else None
     dense_failed = False
     try:
         dense = _dense_items(embeddings, vector_store, query, limit)
@@ -133,14 +163,19 @@ def hybrid_search(
         dense_failed = True
     sparse_failed = False
     try:
-        sparse = search_chunks(lexical_store, query, top_k=limit)
+        sparse = (
+            sparse_future.result()
+            if sparse_future is not None
+            else search_chunks(lexical_store, query, top_k=limit)
+        )
     except Exception as exc:
         if dense_failed:
             raise StoreError("hybrid retrieval unavailable: both retrieval legs failed") from exc
         log.warning("lexical retrieval unavailable (%s)", type(exc).__name__)
         sparse = []
         sparse_failed = True
-    if (dense_failed or sparse_failed) and on_degraded is not None:
+    retrieval_degraded = dense_failed or sparse_failed
+    if retrieval_degraded and on_degraded is not None:
         on_degraded()
 
     # A single contributing leg already provides its ranking and native evidence score.
@@ -157,4 +192,6 @@ def hybrid_search(
             if key not in seen:
                 seen.add(key)
                 ranked.append(replace(item, locator=locators[key]))
-    return rerank_or_original(reranker, query, ranked)[:top_k]
+    return rerank_or_original(
+        reranker, query, ranked, on_degraded=None if retrieval_degraded else on_degraded,
+    )[:top_k]

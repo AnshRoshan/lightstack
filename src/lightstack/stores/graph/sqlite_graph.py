@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +15,23 @@ from ...utils import get_logger, norm_name, sha1
 from .base import GraphStore
 
 log = get_logger("lightstack.graph.sqlite")
+
+_MAX_SEEDS = 60
+_MAX_HOPS = 3
+_MAX_FRONTIER = 60
+_MAX_EDGES_PER_HOP = 200
+_MAX_CHUNKS = 40
+_MAX_PREDICATE_TERMS = 12
+_QUERY_WORD = re.compile(r"[^\W_]{3,}")
+
+
+def _predicate_words(text: str) -> list[str]:
+    return _QUERY_WORD.findall(unicodedata.normalize("NFC", text.casefold()))
+
+
+def _predicate_overlap(predicate: str, *terms: str) -> int:
+    return len(set(_predicate_words(predicate)).intersection(terms))
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS entities(
@@ -41,6 +60,7 @@ CREATE TABLE IF NOT EXISTS chunk_entities(
     entity_id TEXT NOT NULL,
     PRIMARY KEY(chunk_id, entity_id)
 );
+CREATE INDEX IF NOT EXISTS idx_chunk_entities_entity ON chunk_entities(entity_id, chunk_id);
 CREATE TABLE IF NOT EXISTS communities(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     summary TEXT NOT NULL DEFAULT '',
@@ -62,6 +82,7 @@ class SQLiteGraphStore(GraphStore):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._conn.create_function("predicate_overlap", -1, _predicate_overlap, deterministic=True)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
@@ -132,10 +153,20 @@ class SQLiteGraphStore(GraphStore):
 
     # -- reads ---------------------------------------------------------------
     def neighborhood(self, query: str, limit: int = 25, max_hops: int = 2) -> dict[str, Any]:
-        tokens = list(dict.fromkeys(t for t in norm_name(query).split() if len(t) >= 3))[:6]
+        normalized_query = norm_name(query)
+        tokens = list(dict.fromkeys(t for t in normalized_query.split() if len(t) >= 3))[:6]
         empty = {"seeds": [], "entities": [], "relations": [], "chunk_ids": []}
         if not tokens or limit <= 0:
             return empty
+        limit = min(limit, _MAX_SEEDS)
+        hops = max(1, min(int(max_hops), _MAX_HOPS))
+        # Literal predicate matches provide a cheap relevance signal. They are
+        # not semantic similarity or a calibrated probability.
+        terms = list(dict.fromkeys(_predicate_words(query)))[:_MAX_PREDICATE_TERMS]
+        # Score in SQLite so a high-degree node cannot hide a later match
+        # behind the candidate cap. Use the same score for final ranking.
+        term_marks = ", ".join("?" for _ in terms)
+        predicate_hits = f"predicate_overlap(rel, {term_marks})" if terms else "0"
         with self._lock:
             cur = self._conn.cursor()
             # Rank all token matches together. Per-token quotas used to discard real
@@ -145,40 +176,47 @@ class SQLiteGraphStore(GraphStore):
                 f"SELECT id, name, type, description, degree FROM "
                 f"(SELECT *, ({hits}) AS hits FROM entities) "
                 "WHERE hits > 0 ORDER BY (name_norm = ?) DESC, hits DESC, degree DESC, id LIMIT ?",
-                (*tokens, norm_name(query), limit),
+                (*tokens, normalized_query, limit),
             ).fetchall()
             seeds = [
                 {"id": r[0], "name": r[1], "type": r[2], "description": r[3], "degree": r[4]}
                 for r in rows
             ]
             if not seeds:
-                return {"seeds": [], "entities": [], "relations": [], "chunk_ids": []}
+                return empty
 
-            frontier = [s["id"] for s in seeds]
-            entity_rows: dict[str, tuple] = {s["id"]: None for s in seeds}
+            seed_ids = [s["id"] for s in seeds]
+            frontier = seed_ids
+            depth = dict.fromkeys(seed_ids, 0)
+            entity_rows: dict[str, tuple | None] = {row[0]: row for row in rows}
             relation_rows: list[tuple] = []
             seen_rel_ids: set[int] = set()
-            for _ in range(max(1, max_hops)):
+            for hop in range(1, hops + 1):
                 if not frontier:
                     break
                 marks = ",".join("?" * len(frontier))
+                previous = sorted(seen_rel_ids)
+                exclude = f" AND id NOT IN ({','.join('?' * len(previous))})" if previous else ""
+                # Prefer observed predicates linked to the query BEFORE the
+                # fanout cap, rather than losing them to older hub edges.
                 rels = cur.execute(
-                    f"SELECT id, src_id, dst_id, rel, description, chunk_id, weight "
-                    f"FROM relations WHERE src_id IN ({marks}) OR dst_id IN ({marks}) ORDER BY id LIMIT 400",
-                    (*frontier, *frontier),
+                    f"SELECT id, src_id, dst_id, rel, description, chunk_id, "
+                    f"{predicate_hits} AS hits FROM relations "
+                    f"WHERE (src_id IN ({marks}) OR dst_id IN ({marks})){exclude} "
+                    "ORDER BY hits DESC, chunk_id, src_id, dst_id, rel, description, id LIMIT ?",
+                    (*terms, *frontier, *frontier, *previous, _MAX_EDGES_PER_HOP),
                 ).fetchall()
                 new_frontier: list[str] = []
-                known = set(entity_rows.keys())
-                for rid, src, dst, rel, desc, cid, w in rels:
-                    if rid not in seen_rel_ids:
-                        seen_rel_ids.add(rid)
-                        relation_rows.append((rid, src, dst, rel, desc, cid, w))
-                    for node in (dst if src in known else src,):
-                        if node not in known:
-                            known.add(node)
+                for row in rels:
+                    rid, src, dst, *_rest = row
+                    seen_rel_ids.add(rid)
+                    relation_rows.append(row)
+                    for node in (src, dst):
+                        if node not in depth:
+                            depth[node] = hop
                             new_frontier.append(node)
                             entity_rows[node] = None
-                frontier = new_frontier[:60]
+                frontier = new_frontier[:_MAX_FRONTIER]
 
             missing = [eid for eid, row in entity_rows.items() if row is None]
             if missing:
@@ -194,21 +232,52 @@ class SQLiteGraphStore(GraphStore):
                 for r in entity_rows.values()
                 if r is not None
             ]
-            chunk_ids: list[str] = []
-            for r in relation_rows:
-                if r[5] and r[5] not in chunk_ids:
-                    chunk_ids.append(r[5])
-            seed_chunk_ids = [
-                row[0]
-                for row in cur.execute(
-                    f"SELECT DISTINCT chunk_id FROM chunk_entities WHERE entity_id IN "
-                    f"({','.join('?' * len(seeds))}) ORDER BY chunk_id LIMIT 40",
-                    [s["id"] for s in seeds],
-                ).fetchall()
-            ]
-            for cid in seed_chunk_ids:
-                if cid not in chunk_ids:
-                    chunk_ids.append(cid)
+            # Candidate evidence includes seed-only mentions; never require an
+            # extracted relationship to retrieve a chunk with direct evidence.
+            seed_marks = ",".join("?" * len(seed_ids))
+            seed_mentions = cur.execute(
+                f"SELECT chunk_id, COUNT(*) AS matches FROM chunk_entities "
+                f"WHERE entity_id IN ({seed_marks}) AND chunk_id != '' "
+                "GROUP BY chunk_id ORDER BY matches DESC, chunk_id LIMIT ?",
+                (*seed_ids, _MAX_CHUNKS),
+            ).fetchall()
+            chunk_hits: dict[str, int] = {}
+            chunk_depth: dict[str, int] = {}
+            for _, src, dst, _rel, _desc, cid, hits in relation_rows:
+                if not cid:
+                    continue
+                chunk_hits[cid] = max(chunk_hits.get(cid, 0), hits)
+                # A chunk reaching the seed through a traversed relation is
+                # proximity-zero when the relation is directly incident to it.
+                distance = min(depth[src], depth[dst])
+                chunk_depth[cid] = min(chunk_depth.get(cid, _MAX_HOPS), distance)
+            for cid, _ in seed_mentions:
+                chunk_depth[cid] = 0
+
+            candidate_ids = sorted(chunk_depth)
+            seed_counts: dict[str, int] = {}
+            if candidate_ids:
+                candidate_marks = ",".join("?" * len(candidate_ids))
+                seed_counts = dict(cur.execute(
+                    f"SELECT chunk_id, COUNT(*) FROM chunk_entities "
+                    f"WHERE entity_id IN ({seed_marks}) AND chunk_id IN ({candidate_marks}) GROUP BY chunk_id",
+                    (*seed_ids, *candidate_ids),
+                ))
+            for cid in seed_counts:
+                chunk_depth[cid] = 0
+
+            def rank(cid: str) -> tuple[int, int, int, str]:
+                return (
+                    -seed_counts.get(cid, 0),
+                    -chunk_hits.get(cid, 0),
+                    chunk_depth.get(cid, _MAX_HOPS + 1),
+                    cid,
+                )
+
+            chunk_ids = sorted(candidate_ids, key=rank)[:_MAX_CHUNKS]
+            relation_rows.sort(
+                key=lambda r: (rank(r[5]), -r[6], r[1], r[2], r[3], r[4], r[0]),
+            )
             return {
                 "seeds": seeds,
                 "entities": entities,
@@ -216,7 +285,7 @@ class SQLiteGraphStore(GraphStore):
                     {"id": r[0], "src": r[1], "dst": r[2], "rel": r[3], "description": r[4], "chunk_id": r[5]}
                     for r in relation_rows
                 ],
-                "chunk_ids": chunk_ids[:40],
+                "chunk_ids": chunk_ids,
             }
 
     def all_entities(self) -> list[dict[str, Any]]:

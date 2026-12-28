@@ -36,7 +36,8 @@ def _get_docling():
             from docling.document_converter import DocumentConverter
         except ImportError as e:
             raise ParseError(
-                f"docling not available ({e}); install with: pip install docling"
+                "Rich document conversion unavailable; run 'uv sync --locked --extra documents' "
+                "in the LightStack checkout"
             ) from e
         log.info("initializing Docling converter (first run downloads models) …")
         _docling_converter = DocumentConverter()

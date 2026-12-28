@@ -147,6 +147,7 @@ class TestServiceCacheIntegration:
     def test_second_query_hits_cache(self, app_config, tmp_path):
         from lightstack.service import LightStack
 
+        app_config.rerank.provider = "none"  # no model-based reranker is available in offline tests
         svc = LightStack(app_config)
         svc._embeddings = FakeEmbeddings()
         svc._llm = FakeLLM([

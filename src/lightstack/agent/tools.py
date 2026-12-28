@@ -249,6 +249,7 @@ class ToolContext:
     max_hops: int = 2
     max_steps: int = 8
     strip_refinement: bool = True
+    parallel_hybrid: bool = field(default=False, kw_only=True)
     citations: dict[str, Citation] = field(default_factory=dict)
     last_verdict: str | None = None
     retrieval_degraded: bool = False
@@ -324,17 +325,23 @@ def make_executor(
                 return _format_hits(ctx, items, limit=args["top_k"])
 
             if name == "search_chunks":
-                items = search_chunks(ctx.lexical_store, args["query"], args["top_k"], reranker=ctx.reranker)
+                items = search_chunks(
+                    ctx.lexical_store, args["query"], args["top_k"],
+                    reranker=ctx.reranker, on_degraded=ctx.mark_degraded,
+                )
                 return _format_hits(ctx, items, limit=len(items))
 
             if name == "semantic_search":
-                items = semantic_search(ctx.embeddings, ctx.vector_store, args["query"], args["top_k"], reranker=ctx.reranker)
+                items = semantic_search(
+                    ctx.embeddings, ctx.vector_store, args["query"], args["top_k"],
+                    reranker=ctx.reranker, on_degraded=ctx.mark_degraded,
+                )
                 return _format_hits(ctx, items, limit=len(items))
 
             if name == "hybrid_search":
                 items = hybrid_search(
                     ctx.embeddings, ctx.vector_store, ctx.lexical_store, args["query"], args["top_k"],
-                    reranker=ctx.reranker, on_degraded=ctx.mark_degraded,
+                    reranker=ctx.reranker, parallel=ctx.parallel_hybrid, on_degraded=ctx.mark_degraded,
                 )
                 return _format_hits(ctx, items, limit=len(items))
 
@@ -347,6 +354,7 @@ def make_executor(
                     args["question"],
                     top_k=args["top_k"],
                     reranker=ctx.reranker,
+                    parallel_hybrid=ctx.parallel_hybrid,
                     on_degraded=ctx.mark_degraded,
                 )
                 return format_decomposed(subs, items, ctx.register)

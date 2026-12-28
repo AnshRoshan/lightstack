@@ -68,12 +68,17 @@ class AgentConfig(BaseModel):
     memory_turns: int = 3  # conversation turns remembered per session (0 disables memory)
     recall_enabled: bool = True  # past Q&A becomes retrievable via the recall_memory tool
     query_intelligence: bool = True  # adaptive routing: classify before retrieval (mode=auto)
+    fast_routing: bool = False  # conservative no-LLM routing for narrowly recognized questions
+    parallel_hybrid: bool = False  # overlap independent dense and lexical retrieval legs
 
 
 class CacheConfig(BaseModel):
     enabled: bool = True
     threshold: float = 0.95
     fuzzy_threshold: float = 0.98
+    evidence_enabled: bool = False
+    evidence_max_entries: int = Field(default=64, ge=1, le=1024)
+    evidence_max_bytes: int = Field(default=4 * 1024 * 1024, ge=1, le=64 * 1024 * 1024)
 
 
 class IndexConfig(BaseModel):

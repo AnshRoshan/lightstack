@@ -4,13 +4,23 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections import Counter
+from collections.abc import Callable
 from math import isfinite
 from typing import Any, TypeVar
 
+from ..errors import ProviderError
 from ..utils import get_logger
 
 log = get_logger("lightstack.rerank")
 _T = TypeVar("_T")
+_CROSS_ENCODER_SETUP = (
+    "Local cross-encoder unavailable; run 'uv sync --locked --extra local' "
+    "in the LightStack checkout or set rerank.provider to none"
+)
+
+
+class _CrossEncoderUnavailable(ProviderError):
+    """The configured cross-encoder runtime could not be imported."""
 
 
 class Reranker(ABC):
@@ -37,7 +47,10 @@ class CrossEncoderReranker(Reranker):
 
     def _ensure(self):
         if self._model is None:
-            from sentence_transformers import CrossEncoder
+            try:
+                from sentence_transformers import CrossEncoder
+            except ImportError as e:
+                raise _CrossEncoderUnavailable(_CROSS_ENCODER_SETUP) from e
 
             log.info("loading reranker %s …", self.model_name)
             self._model = CrossEncoder(self.model_name, max_length=512)
@@ -104,11 +117,15 @@ class CohereReranker(Reranker):
         return [items[index] for index in order]
 
 
-
 def rerank_or_original(
-    reranker: Reranker | None, query: str, items: list[_T], text_key: str = "text"
+    reranker: Reranker | None,
+    query: str,
+    items: list[_T],
+    text_key: str = "text",
+    *,
+    on_degraded: Callable[[], None] | None = None,
 ) -> list[_T]:
-    """A reranker may reorder evidence, but never silently add or discard it."""
+    """Keep evidence on reranking failure and signal fallback to cache callers."""
     if reranker is None or not items:
         return items
     try:
@@ -117,7 +134,12 @@ def rerank_or_original(
             raise ValueError("ranking is not a permutation of the candidates")
         return ranked
     except Exception as exc:
-        log.warning("reranking unavailable (%s); using retrieval order", type(exc).__name__)
+        if isinstance(exc, _CrossEncoderUnavailable):
+            log.warning("%s; using retrieval order", _CROSS_ENCODER_SETUP)
+        else:
+            log.warning("reranking unavailable (%s); using retrieval order", type(exc).__name__)
+        if on_degraded is not None:
+            on_degraded()
         return items
 
 

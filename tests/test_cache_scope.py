@@ -13,6 +13,7 @@ from lightstack.service import LightStack
 
 
 def _svc(config, answers):
+    config.rerank.provider = "none"  # these offline fixtures exercise cache scope, not reranking
     svc = LightStack(config)
     svc._embeddings = FakeEmbeddings()
     svc._llm = FakeLLM([{"content": a} for a in answers])
