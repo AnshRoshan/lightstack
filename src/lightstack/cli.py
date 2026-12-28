@@ -241,6 +241,41 @@ def index_doctor_command(
         raise typer.Exit(1)
 
 
+@app.command("index-backup")
+def index_backup_command(
+    destination: Path = typer.Argument(..., help="New local ZIP outside the index root"),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+    root: Path | None = typer.Option(None, "--root", help="Explicit local index directory"),
+    writers_stopped: bool = typer.Option(False, "--writers-stopped", help="Confirm all index writers are stopped"),
+):
+    """Export committed lexical/vector evidence to a new sensitive local archive."""
+    from .config import load_config
+    from .index_backup import BackupError, export_index_backup
+
+    directory = root if root is not None else load_config(_effective_config(config)).resolved_root()
+    try:
+        result = export_index_backup(directory, destination, writers_stopped=writers_stopped)
+    except BackupError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+
+
+@app.command("index-backup-verify")
+def index_backup_verify_command(
+    archive: Path = typer.Argument(..., help="Explicit local logical ZIP"),
+):
+    """Verify backup structure and internal hashes without extracting or restoring."""
+    from .index_backup import BackupError, verify_index_backup
+
+    try:
+        result = verify_index_backup(archive)
+    except BackupError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+
+
 @app.command()
 def reset(
     yes: bool = typer.Option(False, "--yes", "-y", prompt=False),
@@ -420,6 +455,7 @@ def bench(
                     return hybrid_search(
                         svc.embeddings, svc.vector, svc.lexical, question, top_k=k,
                         reranker=reranker, on_degraded=mark_degraded,
+                        diverse_evidence=getattr(getattr(svc.cfg, "agent", None), "diverse_evidence", False),
                     )
                 finally:
                     degraded_cases += int(degraded)

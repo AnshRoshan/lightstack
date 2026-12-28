@@ -8,13 +8,17 @@ from typing import Any
 from ..provenance import normalize_locator
 from ..providers.reranker import rerank_or_original
 from ..types import RetrievedItem
+from .diversity import diversity_candidate_window, select_diverse_evidence
 
 
-def search_pages(lexical_store, query: str, top_k: int = 5) -> list[RetrievedItem]:
+def search_pages(
+    lexical_store, query: str, top_k: int = 5, *, diverse_evidence: bool = False,
+) -> list[RetrievedItem]:
     if top_k <= 0 or not query.strip():
         return []
-    hits = lexical_store.search(query, kind="page", top_k=top_k)
-    return [
+    limit = diversity_candidate_window(top_k, enabled=diverse_evidence)
+    hits = lexical_store.search(query, kind="page", top_k=limit)
+    items = [
         RetrievedItem(
             chunk_id=r["id"],
             doc_id=r["doc_id"],
@@ -27,6 +31,7 @@ def search_pages(lexical_store, query: str, top_k: int = 5) -> list[RetrievedIte
         )
         for r in hits
     ]
+    return select_diverse_evidence(items, top_k, enabled=diverse_evidence)
 
 
 def search_chunks(
@@ -36,12 +41,19 @@ def search_chunks(
     reranker=None,
     *,
     on_degraded: Callable[[], None] | None = None,
+    diverse_evidence: bool = False,
 ) -> list[RetrievedItem]:
     if top_k <= 0 or not query.strip():
         return []
-    limit = max(top_k * 3, 20) if reranker is not None else top_k
+    limit = (
+        max(top_k * 3, 20) if reranker is not None
+        else diversity_candidate_window(top_k, enabled=diverse_evidence)
+    )
     items = _chunk_items(lexical_store.search(query, kind="chunk", top_k=limit))
-    return rerank_or_original(reranker, query, items, on_degraded=on_degraded)[:top_k]
+    ranked = rerank_or_original(reranker, query, items, on_degraded=on_degraded)
+    return select_diverse_evidence(
+        ranked, top_k, enabled=diverse_evidence and (reranker is None or ranked is not items),
+    )
 
 
 def search_identifier_candidates(lexical_store, identifier: str, top_k: int = 20) -> list[RetrievedItem]:

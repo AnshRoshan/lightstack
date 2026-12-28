@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import unicodedata
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -16,27 +17,96 @@ from ..utils import get_logger
 
 log = get_logger("lightstack.lexical")
 
-_SCHEMA_FIELDS = ("id", "kind", "doc_id", "title", "body", "source", "meta")
+LEGACY_PROFILE = "legacy-v1"
+UNICODE_PROFILE = "unicode-nfc-v1"
+_LEXICAL_PROFILES = (LEGACY_PROFILE, UNICODE_PROFILE)
+_UNICODE_TOKENIZER = "lightstack_unicode_nfc_v1"
+_UNICODE_SEARCH_FIELDS = ("title_search", "body_search")
+_LITERAL_SEARCH_FIELDS = ("title", "body")
+_MAX_UNICODE_TERM_BYTES = 128
 _BAD_QUERY_CHARS = re.compile(r'[\[\]{}()^"~*?:\\/&|!+-]')
 _IDENTIFIER = re.compile(r"([a-zA-Z]{2,12})-([0-9]{1,12})")
 
 
+def _schema_for(profile: str) -> tantivy.Schema:
+    b = tantivy.SchemaBuilder()
+    b.add_text_field("id", stored=True, tokenizer_name="raw")
+    b.add_text_field("kind", stored=True, tokenizer_name="raw")
+    b.add_text_field("doc_id", stored=True, tokenizer_name="raw")
+    b.add_text_field("title", stored=True)
+    b.add_text_field("body", stored=True)
+    b.add_text_field("source", stored=True, tokenizer_name="raw")
+    b.add_text_field("meta", stored=True, tokenizer_name="raw")
+    if profile == UNICODE_PROFILE:
+        for field in _UNICODE_SEARCH_FIELDS:
+            b.add_text_field(field, tokenizer_name=_UNICODE_TOKENIZER)
+    return b.build()
+
+
+def lexical_profile_for_schema(schema: tantivy.Schema) -> str | None:
+    """Read exact persisted schema identity, including tokenizer/version name."""
+    return next((profile for profile in _LEXICAL_PROFILES if schema == _schema_for(profile)), None)
+
+
+def _unicode_analyzer() -> tantivy.TextAnalyzer:
+    # Retain combining marks as part of words. NFC is applied to derived
+    # fields/query separately; this is neither accent folding nor stemming.
+    return (
+        tantivy.TextAnalyzerBuilder(tantivy.Tokenizer.regex(r"[\p{L}\p{M}\p{N}]+"))
+        .filter(tantivy.Filter.remove_long(_MAX_UNICODE_TERM_BYTES))
+        .filter(tantivy.Filter.lowercase())
+        .build()
+    )
+
+
 class LexicalStore:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, profile: str = LEGACY_PROFILE):
+        if profile not in _LEXICAL_PROFILES:
+            raise ValueError(f"unsupported lexical profile: {profile!r}")
         self.dir = Path(root) / "lexical"
+        self._profile = profile
         self._index: tantivy.Index | None = None
         self._open_lock = Lock()
 
+    @property
+    def profile(self) -> str:
+        return self._profile
+
     def _schema(self) -> tantivy.Schema:
-        b = tantivy.SchemaBuilder()
-        b.add_text_field("id", stored=True, tokenizer_name="raw")
-        b.add_text_field("kind", stored=True, tokenizer_name="raw")
-        b.add_text_field("doc_id", stored=True, tokenizer_name="raw")
-        b.add_text_field("title", stored=True)
-        b.add_text_field("body", stored=True)
-        b.add_text_field("source", stored=True, tokenizer_name="raw")
-        b.add_text_field("meta", stored=True, tokenizer_name="raw")
-        return b.build()
+        return _schema_for(self._profile)
+
+    def _register(self, index: tantivy.Index) -> None:
+        if self._profile == UNICODE_PROFILE:
+            index.register_tokenizer(_UNICODE_TOKENIZER, _unicode_analyzer())
+
+    def _existing_index(self) -> tantivy.Index | None:
+        """Open only known profile-compatible indexes; never create or erase one."""
+        if not self.dir.exists():
+            return None
+        try:
+            if not tantivy.Index.exists(str(self.dir)):
+                if any(self.dir.iterdir()):
+                    raise StoreError("lexical directory contains an unrecognized index; explicit rebuild required")
+                return None
+            index = tantivy.Index.open(str(self.dir))
+        except StoreError:
+            raise
+        except Exception as exc:
+            raise StoreError(f"corrupt lexical index at {self.dir}; explicit rebuild required") from exc
+        actual = lexical_profile_for_schema(index.schema)
+        if actual != self._profile:
+            raise StoreError(
+                f"lexical profile mismatch: index={actual or 'unknown'}, configured={self._profile}; "
+                "explicit reset and re-index required"
+            )
+        self._register(index)
+        return index
+
+    def validate_profile(self) -> None:
+        """Non-creating admission check, before corpus writes or cached answers."""
+        with self._open_lock:
+            if self._index is None:
+                self._index = self._existing_index()
 
     def _open(self) -> tantivy.Index:
         existing = self._index
@@ -47,14 +117,11 @@ class LexicalStore:
         with self._open_lock:
             if self._index is not None:
                 return self._index
-            if self.dir.exists() and tantivy.Index.exists(str(self.dir)):
-                try:
-                    index = tantivy.Index.open(str(self.dir))
-                except Exception as e:
-                    raise StoreError(f"corrupt lexical index at {self.dir}; run `lightstack reset` ({e})") from e
-            else:
+            index = self._existing_index()
+            if index is None:
                 self.dir.mkdir(parents=True, exist_ok=True)
                 index = tantivy.Index(self._schema(), path=str(self.dir))
+                self._register(index)
                 index.writer().commit()
             self._index = index
             return index
@@ -66,17 +133,23 @@ class LexicalStore:
         index = self._open()
         writer = index.writer(heap_size=80_000_000)
         for d in docs:
-            writer.add_document(
-                tantivy.Document(
-                    id=[str(d["id"])],
-                    kind=[str(d.get("kind", "chunk"))],
-                    doc_id=[str(d.get("doc_id", ""))],
-                    title=[str(d.get("title", ""))],
-                    body=[str(d.get("body", ""))],
-                    source=[str(d.get("source", ""))],
-                    meta=[str(d.get("meta", "{}"))],
-                )
-            )
+            fields = {
+                "id": [str(d["id"])],
+                "kind": [str(d.get("kind", "chunk"))],
+                "doc_id": [str(d.get("doc_id", ""))],
+                "title": [str(d.get("title", ""))],
+                "body": [str(d.get("body", ""))],
+                "source": [str(d.get("source", ""))],
+                "meta": [str(d.get("meta", "{}"))],
+            }
+            if self._profile == UNICODE_PROFILE:
+                # Derived search data only; raw originals remain the citation
+                # and exact identifier retrieval authority.
+                fields.update({
+                    "title_search": [unicodedata.normalize("NFC", fields["title"][0])],
+                    "body_search": [unicodedata.normalize("NFC", fields["body"][0])],
+                })
+            writer.add_document(tantivy.Document(**fields))
         writer.commit()
         writer.wait_merging_threads()
         index.reload()
@@ -109,13 +182,29 @@ class LexicalStore:
         if not q or top_k <= 0:
             return []
         index = self._open()
+        if self._profile == UNICODE_PROFILE:
+            q = unicodedata.normalize("NFC", q)
+            fields = list(_UNICODE_SEARCH_FIELDS)
+        else:
+            fields = list(_LITERAL_SEARCH_FIELDS)
         try:
-            parsed = index.parse_query(q, ["title", "body"])
+            parsed = index.parse_query(q, fields)
         except Exception:
-            words = " ".join(re.findall(r"\w{3,}", q))
-            if not words:
-                return []
-            parsed = index.parse_query(words, ["title", "body"])
+            if self._profile == UNICODE_PROFILE:
+                # Do not apply Python's \w fallback, which drops dependent
+                # marks. Use the actual analyzer and literal term queries.
+                terms = list(dict.fromkeys(_unicode_analyzer().analyze(q)))[:64]
+                if not terms:
+                    return []
+                parsed = tantivy.Query.boolean_query([
+                    (tantivy.Occur.Should, tantivy.Query.term_query(index.schema, field, term))
+                    for field in fields for term in terms
+                ])
+            else:
+                words = " ".join(re.findall(r"\w{3,}", q))
+                if not words:
+                    return []
+                parsed = index.parse_query(words, fields)
         return self._search_hits(index, parsed, kind, top_k)
 
     def search_identifier_candidates(
@@ -129,7 +218,7 @@ class LexicalStore:
         terms = [term.lower() for term in match.groups()]
         parsed = tantivy.Query.boolean_query([
             (tantivy.Occur.Should, tantivy.Query.phrase_query(index.schema, field, terms))
-            for field in ("title", "body")
+            for field in _LITERAL_SEARCH_FIELDS
         ])
         return self._search_hits(index, parsed, "chunk", top_k)
 

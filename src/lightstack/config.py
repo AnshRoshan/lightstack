@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import yaml
@@ -27,6 +27,9 @@ class EmbeddingConfig(BaseModel):
     base_url: str | None = None
     api_key_env: str = "OPENAI_API_KEY"
     batch_size: int = 64
+    reuse_enabled: bool = False
+    reuse_max_entries: int = Field(default=10_000, ge=1, le=100_000)
+    reuse_max_bytes: int = Field(default=64 * 1024 * 1024, ge=4, le=1024 * 1024 * 1024)
 
 
 class LLMConfig(BaseModel):
@@ -41,6 +44,7 @@ class LLMConfig(BaseModel):
 class RerankConfig(BaseModel):
     provider: str = "auto"
     model: str = DEFAULT_RERANK_MODEL
+    max_candidates: int | None = Field(default=None, ge=2, le=1000)
 
 
 class ChunkingConfig(BaseModel):
@@ -71,6 +75,7 @@ class AgentConfig(BaseModel):
     query_intelligence: bool = True  # adaptive routing: classify before retrieval (mode=auto)
     fast_routing: bool = False  # conservative no-LLM routing for narrowly recognized questions
     parallel_hybrid: bool = False  # overlap independent dense and lexical retrieval legs
+    diverse_evidence: bool = False  # defer literal redundancy at the same observed location
 
 
 class CacheConfig(BaseModel):
@@ -84,6 +89,7 @@ class CacheConfig(BaseModel):
 
 class IndexConfig(BaseModel):
     root: str = ".lightstack"
+    lexical_profile: Literal["legacy-v1", "unicode-nfc-v1"] = "legacy-v1"
 
 
 class GenerationConfig(BaseModel):
@@ -99,6 +105,10 @@ class ServerConfig(BaseModel):
     auth_token: str | None = None  # when set, operational API endpoints require Bearer auth
     cors_origins: list[str] = Field(default_factory=list, max_length=16)
     max_request_bytes: int = Field(default=256 * 1024, ge=1024, le=1024 * 1024)
+    uploads_enabled: bool = False
+    upload_max_file_bytes: int = Field(default=50 * 1024 * 1024, ge=1, le=50 * 1024 * 1024)
+    upload_max_total_bytes: int = Field(default=256 * 1024 * 1024, ge=1, le=512 * 1024 * 1024)
+    upload_max_files: int = Field(default=64, ge=1, le=64)
 
     @field_validator("cors_origins")
     @classmethod
@@ -156,9 +166,28 @@ class RuntimeConfig(BaseModel):
     offline: bool = False
 
 
+class OcrConfig(BaseModel):
+    enabled: bool = False
+    language: str = Field(default="eng", pattern=r"^[a-zA-Z0-9_]{1,32}(?:\+[a-zA-Z0-9_]{1,32}){0,3}$")
+    dpi: int = Field(default=220, ge=96, le=300, strict=True)
+    max_pages: int = Field(default=12, ge=1, le=100, strict=True)
+    max_pixels: int = Field(default=8_000_000, ge=1, le=16_000_000, strict=True)
+    max_total_pixels: int = Field(default=48_000_000, ge=1, le=160_000_000, strict=True)
+    page_timeout: float = Field(default=12, ge=0.1, le=30)
+    document_timeout: float = Field(default=90, ge=0.1, le=300)
+
+    def options(self):
+        if not self.enabled:
+            return None
+        from .ingestion.pdf_ocr import OcrOptions
+
+        return OcrOptions(**self.model_dump(exclude={"enabled"}))
+
+
 class AppConfig(BaseModel):
     mode: str = "hybrid"
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+    ocr: OcrConfig = Field(default_factory=OcrConfig)
     vertical: str | None = None  # legal | medical | academic — applies domain presets
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)

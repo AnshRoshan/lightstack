@@ -91,6 +91,8 @@ def run_eval(service: LightStack, golden_path: str | Path, k: int = 8) -> dict[s
     # Fail closed if the current embedder differs from the indexed profile.
     from ..pipeline import assert_embedding_profile
 
+    if service.lexical is not None:
+        service.lexical.validate_profile()
     assert_embedding_profile(service.root, service.cfg, service.embeddings)
 
     hits = 0
@@ -122,6 +124,7 @@ def run_eval(service: LightStack, golden_path: str | Path, k: int = 8) -> dict[s
         items = hybrid_search(
             service.embeddings, service.vector, service.lexical, question, top_k=k,
             reranker=service.reranker, on_degraded=mark_degraded,
+            diverse_evidence=getattr(getattr(service.cfg, "agent", None), "diverse_evidence", False),
         )[:k]
         degraded_cases += int(degraded)
 

@@ -91,6 +91,13 @@
   .log { font-size:12px; background:var(--panel); border:1px solid var(--border); border-radius:8px;
          padding:8px 10px; margin-top:10px; white-space:pre-wrap; color:var(--dim); min-height:38px; }
   .log.ok { color:var(--green); } .log.bad { color:var(--red); }
+  #uploadDrop { border:1px dashed var(--border2); border-radius:8px; padding:12px; margin-bottom:8px; }
+  #uploadDrop input { max-width:100%; color:var(--text); margin-top:8px; }
+  #uploadSelected, #uploadQueue { margin:8px 0; overflow-wrap:anywhere; }
+  .upload-row { display:flex; gap:8px; align-items:center; margin:6px 0; }
+  .upload-row label { flex:1; }
+  .upload-row button { background:var(--panel); color:var(--text); border:1px solid var(--border2);
+                        border-radius:5px; padding:4px 8px; cursor:pointer; }
   .empty { color:var(--dim); text-align:center; margin-top:16vh; font-size:15px; line-height:2; }
   .empty .big { font-size:42px; }
   .kv { font-size:12.5px; color:var(--dim); line-height:1.9; }
@@ -155,7 +162,20 @@
     </div>
 
     <div class="pane" id="pane-data">
-      <h3 class="sec">Index files or folders (server-local paths)</h3>
+      <h3 class="sec">Local file staging</h3>
+      <p id="uploadAvailability" class="kv">Checking upload availability…</p>
+      <div id="uploadDrop">
+        <label for="uploadFiles">Choose files or drop files here (does not upload automatically)</label>
+        <input type="file" id="uploadFiles" multiple disabled>
+      </div>
+      <div id="uploadSelected" class="kv"></div>
+      <button type="button" class="primary" id="stageUploads" disabled style="width:100%;padding:9px 0;">Stage selected files</button>
+      <h3 class="sec" style="margin-top:12px;">Staged files</h3>
+      <div id="uploadQueue" class="kv"></div>
+      <button type="button" class="primary" id="indexUploads" disabled style="width:100%;padding:9px 0;">Index checked staged files (offline)</button>
+      <div id="uploadLog" class="log" role="status" aria-live="polite">Select files to begin.</div>
+
+      <h3 class="sec" style="margin-top:18px;">Index files or folders (server-local paths)</h3>
       <div class="field"><label>Paths (comma-separated)</label>
         <input type="text" id="idxPaths" placeholder="D:\docs, D:\notes\spec.pdf"></div>
       <div class="checks">
@@ -249,6 +269,7 @@ async function boot() {
       row.appendChild(document.createTextNode(': ' + (typeof value === 'object' ? JSON.stringify(value) : String(value))));
       info.appendChild(row);
     }
+    await refreshUploads();
   } catch {
     el.classList.remove('ok'); el.classList.add('err');
     el.textContent = 'server unavailable';
@@ -526,13 +547,166 @@ $('#q').addEventListener('keydown', e => {
 });
 
 /* ---------- data pane ---------- */
+let localSelection = [];
+let uploadStatus = null;
+let uploadBusy = false;
+const checkedUploads = new Set();
+const validUploadID = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
+function updateUploadButtons() {
+  $('#uploadFiles').disabled = !uploadStatus?.available || uploadBusy;
+  $('#stageUploads').disabled = !uploadStatus?.available || uploadBusy || !localSelection.length;
+  $('#indexUploads').disabled = !uploadStatus?.index_allowed || uploadBusy || !checkedUploads.size;
+}
+function setUploadMessage(message, failed = false) {
+  $('#uploadLog').textContent = message;
+  $('#uploadLog').className = failed ? 'log bad' : 'log';
+}
+function renderLocalSelection() {
+  $('#uploadSelected').textContent = localSelection.map(f => f.name + ' (' + f.size + ' bytes)').join('\n');
+  updateUploadButtons();
+}
+function selectLocalFiles(files) {
+  if (!uploadStatus?.available || uploadBusy) return;
+  const candidates = Array.from(files || []);
+  if (candidates.length > uploadStatus.max_files) {
+    setUploadMessage('Too many files selected.', true);
+    return;
+  }
+  if (candidates.some(f => f.size <= 0 || f.size > uploadStatus.max_file_bytes)) {
+    setUploadMessage('Selected files must be nonempty and within the configured file limit.', true);
+    return;
+  }
+  localSelection = candidates;
+  renderLocalSelection();
+  setUploadMessage('Selected locally. Nothing has been uploaded or indexed.');
+}
+$('#uploadFiles').addEventListener('change', e => selectLocalFiles(e.target.files));
+$('#uploadDrop').addEventListener('dragover', e => e.preventDefault());
+$('#uploadDrop').addEventListener('drop', e => {
+  e.preventDefault();
+  selectLocalFiles(e.dataTransfer?.files);
+});
+function renderUploadQueue() {
+  const queue = $('#uploadQueue');
+  queue.replaceChildren();
+  const rows = Array.isArray(uploadStatus?.uploads) ? uploadStatus.uploads.filter(row => validUploadID(row.upload_id)) : [];
+  for (const id of checkedUploads) if (!rows.some(row => row.upload_id === id)) checkedUploads.delete(id);
+  for (const row of rows) {
+    const div = document.createElement('div'); div.className = 'upload-row';
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = 'checkbox'; input.checked = checkedUploads.has(row.upload_id);
+    input.disabled = !uploadStatus.index_allowed || uploadBusy;
+    input.addEventListener('change', () => {
+      if (input.checked) checkedUploads.add(row.upload_id); else checkedUploads.delete(row.upload_id);
+      updateUploadButtons();
+    });
+    label.append(input, document.createTextNode(' ' + String(row.filename) + ' (' + row.bytes + ' bytes)'));
+    const discard = document.createElement('button'); discard.type = 'button'; discard.textContent = 'Discard';
+    discard.disabled = uploadBusy;
+    discard.addEventListener('click', () => discardStaged(row.upload_id));
+    div.append(label, discard); queue.appendChild(div);
+  }
+  updateUploadButtons();
+}
+async function refreshUploads() {
+  try {
+    const response = await authorizedFetch('/api/uploads');
+    if (!response.ok) throw new Error('Unavailable');
+    uploadStatus = await response.json();
+    $('#uploadAvailability').textContent = !uploadStatus.enabled ? 'File staging is disabled by server configuration.' :
+      !uploadStatus.available ? 'File staging is unavailable on this server.' :
+      !uploadStatus.index_allowed ? 'Staging available; indexing requires offline runtime configuration.' :
+      'Staging available. Offline policy permits indexing; configured local models are still required.';
+    if (Array.isArray(uploadStatus.extensions)) $('#uploadFiles').accept = uploadStatus.extensions.join(',');
+  } catch {
+    uploadStatus = null;
+    $('#uploadAvailability').textContent = 'File staging availability could not be checked.';
+  }
+  renderUploadQueue();
+}
+async function stageSelected() {
+  if (uploadBusy || !uploadStatus?.available || !localSelection.length) return;
+  uploadBusy = true;
+  updateUploadButtons();
+  renderUploadQueue();
+  const remaining = [];
+  let staged = 0;
+  try {
+    for (const file of localSelection) {
+      try {
+        const response = await authorizedFetch('/api/uploads?filename=' + encodeURIComponent(file.name), {
+          method: 'POST', headers: {'Content-Type':'application/octet-stream'}, body: file,
+        });
+        if (!response.ok) throw new Error('Upload failed');
+        staged++;
+      } catch {
+        remaining.push(file);
+      }
+    }
+    localSelection = remaining;
+    $('#uploadFiles').value = '';
+    setUploadMessage(staged + ' files staged. ' + (remaining.length ? remaining.length + ' failed and remain selected.' : 'Nothing has been indexed.'), !!remaining.length);
+  } finally {
+    uploadBusy = false;
+    renderLocalSelection();
+    await refreshUploads();
+  }
+}
+async function discardStaged(id) {
+  if (uploadBusy || !validUploadID(id)) return;
+  uploadBusy = true;
+  renderUploadQueue();
+  try {
+    const response = await authorizedFetch('/api/uploads/discard', {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({upload_id:id}),
+    });
+    setUploadMessage(response.ok ? 'Staged file discarded.' : 'Discard failed. Retry.', !response.ok);
+  } catch {
+    setUploadMessage('Discard unavailable.', true);
+  } finally {
+    uploadBusy = false;
+    await refreshUploads();
+  }
+}
+async function indexStaged() {
+  if (uploadBusy || !uploadStatus?.index_allowed || !checkedUploads.size) return;
+  uploadBusy = true;
+  renderUploadQueue();
+  try {
+    const response = await authorizedFetch('/api/uploads/index', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({upload_ids:Array.from(checkedUploads)}),
+    });
+    if (!response.ok) throw new Error('Index failed');
+    const result = await response.json();
+    setUploadMessage(result.ok ? 'Indexed ' + result.indexed + ' files; skipped ' + result.skipped + '.' + ingestionCoverage(result) :
+      'Upload indexing failed. Staging retained for retry or discard.' + ingestionCoverage(result), !result.ok);
+  } catch {
+    setUploadMessage('Upload indexing did not complete. Check local server status.', true);
+  } finally {
+    uploadBusy = false;
+    await refreshUploads();
+  }
+}
+$('#stageUploads').addEventListener('click', stageSelected);
+$('#indexUploads').addEventListener('click', indexStaged);
+
 function ingestionCoverage(stats) {
   const parts = [];
   if (Number.isSafeInteger(stats.partial_sources) && stats.partial_sources > 0) {
     parts.push(`PARTIAL: ${stats.partial_sources} sources with known extraction limitations.`);
   }
   if (Number.isSafeInteger(stats.textless_pdf_pages) && stats.textless_pdf_pages > 0) {
-    parts.push(`${stats.textless_pdf_pages} PDF pages without native text; OCR not performed.`);
+    parts.push(`${stats.textless_pdf_pages} PDF page${stats.textless_pdf_pages === 1 ? '' : 's'} without usable text.`);
+  }
+  if (Number.isSafeInteger(stats.ocr_attempted_pdf_pages) && stats.ocr_attempted_pdf_pages > 0) {
+    let summary = `OCR attempted on ${stats.ocr_attempted_pdf_pages} PDF page${stats.ocr_attempted_pdf_pages === 1 ? '' : 's'}.`;
+    if (Number.isSafeInteger(stats.ocr_recovered_pdf_pages) && stats.ocr_recovered_pdf_pages >= 0 &&
+        stats.ocr_recovered_pdf_pages <= stats.ocr_attempted_pdf_pages) {
+      summary += ` Text recovered on ${stats.ocr_recovered_pdf_pages} page${stats.ocr_recovered_pdf_pages === 1 ? '' : 's'} (accuracy not verified).`;
+    }
+    parts.push(summary);
   }
   if (Array.isArray(stats.warnings)) {
     for (const warning of stats.warnings) {

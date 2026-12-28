@@ -251,6 +251,7 @@ class ToolContext:
     max_steps: int = 8
     strip_refinement: bool = True
     parallel_hybrid: bool = field(default=False, kw_only=True)
+    diverse_evidence: bool = field(default=False, kw_only=True)
     prompt_budget: PromptBudget | None = field(default=None, kw_only=True)
     offline: bool = field(default=False, kw_only=True)
     citations: dict[str, Citation] = field(default_factory=dict)
@@ -324,13 +325,16 @@ def make_executor(
         args = checked
         try:
             if name == "search_pages":
-                items = search_pages(ctx.lexical_store, args["query"], args["top_k"])
+                items = search_pages(
+                    ctx.lexical_store, args["query"], args["top_k"], diverse_evidence=ctx.diverse_evidence,
+                )
                 return _format_hits(ctx, items, limit=args["top_k"])
 
             if name == "search_chunks":
                 items = search_chunks(
                     ctx.lexical_store, args["query"], args["top_k"],
                     reranker=ctx.reranker, on_degraded=ctx.mark_degraded,
+                    diverse_evidence=ctx.diverse_evidence,
                 )
                 return _format_hits(ctx, items, limit=len(items))
 
@@ -338,6 +342,7 @@ def make_executor(
                 items = semantic_search(
                     ctx.embeddings, ctx.vector_store, args["query"], args["top_k"],
                     reranker=ctx.reranker, on_degraded=ctx.mark_degraded,
+                    diverse_evidence=ctx.diverse_evidence,
                 )
                 return _format_hits(ctx, items, limit=len(items))
 
@@ -345,6 +350,7 @@ def make_executor(
                 items = hybrid_search(
                     ctx.embeddings, ctx.vector_store, ctx.lexical_store, args["query"], args["top_k"],
                     reranker=ctx.reranker, parallel=ctx.parallel_hybrid, on_degraded=ctx.mark_degraded,
+                    diverse_evidence=ctx.diverse_evidence,
                 )
                 return _format_hits(ctx, items, limit=len(items))
 
@@ -359,6 +365,7 @@ def make_executor(
                     reranker=ctx.reranker,
                     parallel_hybrid=ctx.parallel_hybrid,
                     on_degraded=ctx.mark_degraded,
+                    diverse_evidence=ctx.diverse_evidence,
                 )
                 return format_decomposed(subs, items, ctx.register)
 

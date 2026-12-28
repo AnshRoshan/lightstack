@@ -10,6 +10,7 @@ from ..errors import ToolError
 from ..provenance import normalize_locator
 from ..providers.llm import LLMProvider
 from ..providers.reranker import rerank_or_original
+from ..retrieval.diversity import select_diverse_evidence
 from ..retrieval.vector_rag import hybrid_search, rrf
 from ..types import RetrievedItem
 from ..utils import get_logger, truncate
@@ -63,6 +64,7 @@ def decomposed_search(
     *,
     parallel_hybrid: bool = False,
     on_degraded: Callable[[], None] | None = None,
+    diverse_evidence: bool = False,
 ) -> tuple[list[str], list[RetrievedItem]]:
     """Returns (sub_queries_used, fused_items), with one bounded layer of concurrency."""
     sub_queries = decompose(llm, question)
@@ -104,7 +106,9 @@ def decomposed_search(
     ranked = rerank_or_original(reranker, question, merged, on_degraded=mark_rerank_degraded)
     if degraded and on_degraded is not None:
         on_degraded()
-    return [sub for sub, _ in successful], ranked[:top_k]
+    return [sub for sub, _ in successful], select_diverse_evidence(
+        ranked, top_k, enabled=diverse_evidence and not degraded,
+    )
 
 
 def format_decomposed(sub_queries: list[str], items: list[RetrievedItem], register) -> str:
