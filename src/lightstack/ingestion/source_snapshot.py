@@ -178,6 +178,7 @@ def _parse_private(
 
 def capture_source_document(
     path: str | Path, parser: Callable[[Path], Document], *, max_file_bytes: int = MAX_SOURCE_SNAPSHOT_BYTES,
+    on_captured: Callable[[SourceByteReceipt], None] | None = None,
 ) -> Document:
     """Parse only captured, verified bytes from one explicitly selected file.
 
@@ -192,6 +193,8 @@ def capture_source_document(
         raise SourceSnapshotError(str(exc)) from None
     if type(max_file_bytes) is not int or not 1 <= max_file_bytes <= MAX_SOURCE_SNAPSHOT_BYTES:
         raise SourceSnapshotError("source snapshot byte limit is outside supported bounds")
+    if on_captured is not None and not callable(on_captured):
+        raise SourceSnapshotError("invalid trusted source snapshot callback")
     source = Path(path)
     if ".." in source.parts or not source.name:
         raise SourceSnapshotError("source must be an explicit regular file without parent traversal")
@@ -215,6 +218,8 @@ def capture_source_document(
                     private_path = Path(directory).resolve(strict=True) / absolute.name
                     receipt = _copy_bytes(source_fd, private_path, expected)
                     _stable_original(parent, source_fd, absolute, expected)
+                    if on_captured is not None:
+                        on_captured(receipt)
                     document = _parse_private(parser, private_path, source, absolute, receipt)
                     _stable_original(parent, source_fd, absolute, expected)
                     return document
@@ -225,3 +230,54 @@ def capture_source_document(
     except OSError:
         # OSError from private temp operations can include its filename.
         raise SourceSnapshotError(f"could not safely capture source {source.name}") from None
+
+
+def capture_source_receipt(path: str | Path, *, max_file_bytes: int = MAX_SOURCE_SNAPSHOT_BYTES) -> SourceByteReceipt:
+    """Hash one explicit regular local file with descriptor-relative checks.
+
+    No parser, model, temporary copy or index write. A later run must capture
+    and validate its own current private source snapshot again.
+    """
+    try:
+        _platform_check()
+    except ReconcileError as exc:
+        raise SourceSnapshotError(str(exc)) from None
+    if type(max_file_bytes) is not int or not 1 <= max_file_bytes <= MAX_SOURCE_SNAPSHOT_BYTES:
+        raise SourceSnapshotError("source snapshot byte limit is outside supported bounds")
+    raw = Path(path)
+    if ".." in raw.parts or not raw.name:
+        raise SourceSnapshotError("source must be an explicit regular file without parent traversal")
+    source = Path(os.path.abspath(raw))
+    if source.anchor != "/" or len(str(source)) > 4096:
+        raise SourceSnapshotError("source receipt requires a bounded local path")
+    try:
+        parent = _open_root(source.parent)
+        try:
+            expected = os.stat(source.name, dir_fd=parent, follow_symlinks=False)
+            if not stat.S_ISREG(expected.st_mode) or not 0 <= expected.st_size <= max_file_bytes:
+                raise SourceSnapshotError("source receipt requires a bounded regular file")
+            flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+            fd = os.open(source.name, flags, dir_fd=parent)
+            try:
+                if not _same(expected, os.fstat(fd)):
+                    raise SourceSnapshotError("source changed while opening")
+                digest = hashlib.sha256()
+                count = 0
+                while True:
+                    data = os.read(fd, min(_CHUNK, expected.st_size - count + 1))
+                    if not data:
+                        break
+                    count += len(data)
+                    if count > expected.st_size:
+                        raise SourceSnapshotError("source grew during receipt capture")
+                    digest.update(data)
+                if count != expected.st_size:
+                    raise SourceSnapshotError("source shrank during receipt capture")
+                _stable_original(parent, fd, source, expected)
+                return SourceByteReceipt(count, digest.hexdigest())
+            finally:
+                os.close(fd)
+        finally:
+            os.close(parent)
+    except OSError:
+        raise SourceSnapshotError("could not safely capture selected source receipt") from None

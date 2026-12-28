@@ -26,7 +26,6 @@ def _literal(value: str) -> str:
 class VectorStore:
     def __init__(self, root: Path):
         self.dir = Path(root) / "vector"
-        self.dir.mkdir(parents=True, exist_ok=True)
         self._table = None
 
     # -- meta ----------------------------------------------------------------
@@ -42,6 +41,7 @@ class VectorStore:
     def set_meta(self, **kwargs: Any) -> None:
         meta = self.get_meta()
         meta.update(kwargs)
+        self.dir.mkdir(parents=True, exist_ok=True)
         self.meta_path.write_text(json.dumps(meta), encoding="utf-8")
 
     # -- table ---------------------------------------------------------------

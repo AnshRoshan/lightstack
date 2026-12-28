@@ -89,6 +89,7 @@ index:
   lexical_profile: legacy-v1  # unicode-nfc-v1 or unicode-table-v1 require explicit reset/reindex
   capture_source_receipts: false  # exact parser-byte snapshot for optional source reconciliation
   capture_cross_references: false # narrow complete raw Markdown certificates; requires source receipts
+  document_collections_enabled: false # local versioned retrieval scopes, not ACLs
 
 server:
   host: 127.0.0.1

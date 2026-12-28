@@ -97,6 +97,7 @@ class IndexConfig(BaseModel):
     lexical_profile: Literal["legacy-v1", "unicode-nfc-v1", "unicode-table-v1"] = "legacy-v1"
     capture_source_receipts: bool = False  # opt-in verified native source byte snapshot
     capture_cross_references: bool = False  # narrow complete raw Markdown certificates; requires source receipts
+    document_collections_enabled: bool = False  # explicit local retrieval definitions, not ACLs
 
 
 class GenerationConfig(BaseModel):

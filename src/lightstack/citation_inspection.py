@@ -10,6 +10,7 @@ from threading import Lock
 from time import monotonic
 from uuid import uuid4
 
+from .answer_packet import RecordedAnswer, build_answer_packet, retain_recorded_answer
 from .evidence_packet import build_evidence_packet, canonical_refs
 from .provenance import normalize_locator
 
@@ -24,7 +25,7 @@ class CitationStale(Exception):
 
 class CitationSnapshots:
     def __init__(self, *, max_turns: int = 128, max_bytes: int = 2 * 1024 * 1024, ttl: float = 1800):
-        self._turns: OrderedDict[str, tuple[float, str, str | None, bytes]] = OrderedDict()
+        self._turns: OrderedDict[str, tuple[float, str, str | None, bytes, bytes | None]] = OrderedDict()
         self._max_turns = max_turns
         self._max_bytes = max_bytes
         self._ttl = ttl
@@ -32,15 +33,18 @@ class CitationSnapshots:
         self._lock = Lock()
 
     def _remove(self, scope: str) -> None:
-        _, revision, profile, payload = self._turns.pop(scope)
-        self._bytes -= len(scope) + len(revision) + len(profile or "") + len(payload)
+        _, revision, profile, payload, answer_payload = self._turns.pop(scope)
+        self._bytes -= len(scope) + len(revision) + len(profile or "") + len(payload) + len(answer_payload or b"")
 
     def _expire(self, now: float) -> None:
         # Entries remain in insertion order so expiration never needs a scan.
         while self._turns and next(iter(self._turns.values()))[0] <= now:
             self._remove(next(iter(self._turns)))
 
-    def publish(self, revision: str, citations: object, *, profile_digest: str | None = None) -> str | None:
+    def publish(
+        self, revision: str, citations: object, *, profile_digest: str | None = None,
+        recorded_answer: object = None,
+    ) -> str | None:
         if not isinstance(citations, list) or not 1 <= len(citations) <= 100:
             return None
         if profile_digest is not None and (not isinstance(profile_digest, str) or not _PROFILE.fullmatch(profile_digest)):
@@ -72,6 +76,15 @@ class CitationSnapshots:
         size = len(scope) + len(revision) + len(profile_digest or "") + len(payload)
         if size > self._max_bytes:
             return None
+        answer_payload = None
+        if recorded_answer is not None:
+            retained = retain_recorded_answer(recorded_answer, list(rows))
+            encoded = json.dumps({"text": retained.text, "status": retained.status}, separators=(",", ":")).encode("ascii")
+            if size + len(encoded) > self._max_bytes:
+                encoded = json.dumps({"text": None, "status": "answer_over_bound"}, separators=(",", ":")).encode("ascii")
+            if size + len(encoded) <= self._max_bytes:
+                answer_payload = encoded
+                size += len(encoded)
         with self._lock:
             now = monotonic()
             self._expire(now)
@@ -79,7 +92,7 @@ class CitationSnapshots:
                 len(self._turns) >= self._max_turns or self._bytes + size > self._max_bytes
             ):
                 self._remove(next(iter(self._turns)))
-            self._turns[scope] = (now + self._ttl, revision, profile_digest, payload)
+            self._turns[scope] = (now + self._ttl, revision, profile_digest, payload, answer_payload)
             self._bytes += size
         return scope
 
@@ -91,13 +104,15 @@ class CitationSnapshots:
             row = self._turns.get(scope)
             if row is None:
                 return None
-            _, expected, _, payload = row
+            _, expected, _, payload, _ = row
             if revision != expected:
                 self._remove(scope)
                 raise CitationStale()
         return json.loads(payload).get(ref)
 
-    def packet(self, scope: str, refs: list[str], revision: str | None) -> dict | None:
+    def packet(
+        self, scope: str, refs: list[str], revision: str | None, *, include_answer: bool = False,
+    ) -> dict | None:
         """Resolve all selected rows from one immutable stored turn, never by global ref."""
         selected = canonical_refs(refs)
         if not isinstance(scope, str) or not _SCOPE.fullmatch(scope):
@@ -107,13 +122,16 @@ class CitationSnapshots:
             row = self._turns.get(scope)
             if row is None:
                 return None
-            _, expected, profile, payload = row
+            _, expected, profile, payload, answer_payload = row
             if expected != revision:
                 self._remove(scope)
                 raise CitationStale()
         records = json.loads(payload)
         if profile is None or any(ref not in records for ref in selected):
             return None
+        if include_answer:
+            retained = RecordedAnswer(**json.loads(answer_payload)) if answer_payload is not None else RecordedAnswer(None, "answer_not_recorded")
+            return build_answer_packet(scope, expected, profile, records, selected, retained)
         return build_evidence_packet(scope, expected, profile, records, selected)
 
     def clear(self) -> None:
