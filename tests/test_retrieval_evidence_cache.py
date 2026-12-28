@@ -123,7 +123,11 @@ def test_ready_revision_changes_and_legacy_or_dirty_marker_bypass(app_config):
     assert revised[-1]["citations"][0]["locator"]["page"] == 7
     assert _hit(_run(service))
     mark_corpus_revision(service.root, ready=False)
-    assert not _hit(_run(service))
+    calls = len(service.llm.calls)
+    unavailable = _run(service)
+    assert not _hit(unavailable)
+    assert unavailable[-1]["error_code"] == "corpus_recovery_required"
+    assert not unavailable[-1]["citations"] and len(service.llm.calls) == calls
     mark_corpus_revision(service.root, ready=True)
     assert not _hit(_run(service))
 

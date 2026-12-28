@@ -77,7 +77,9 @@ class AgentConfig(BaseModel):
     parallel_hybrid: bool = False  # overlap independent dense and lexical retrieval legs
     diverse_evidence: bool = False  # defer literal redundancy at the same observed location
     batch_probe_embeddings: bool = False  # one bounded embedding call for decomposed probes
+    requirement_ledger: bool = False  # exact per-probe retained evidence, not entailment
     hierarchical_context: bool = False  # direct indexed supplements; requires a configured prompt budget
+    query_expansion: bool = False  # additive variants returned by the existing auto classifier
 
 
 class CacheConfig(BaseModel):
@@ -92,6 +94,7 @@ class CacheConfig(BaseModel):
 class IndexConfig(BaseModel):
     root: str = ".lightstack"
     lexical_profile: Literal["legacy-v1", "unicode-nfc-v1", "unicode-table-v1"] = "legacy-v1"
+    capture_source_receipts: bool = False  # opt-in verified native source byte snapshot
 
 
 class GenerationConfig(BaseModel):

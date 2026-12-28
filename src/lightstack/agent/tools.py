@@ -253,6 +253,7 @@ class ToolContext:
     parallel_hybrid: bool = field(default=False, kw_only=True)
     diverse_evidence: bool = field(default=False, kw_only=True)
     batch_probe_embeddings: bool = field(default=False, kw_only=True)
+    requirement_ledger: bool = field(default=False, kw_only=True)
     prompt_budget: PromptBudget | None = field(default=None, kw_only=True)
     offline: bool = field(default=False, kw_only=True)
     citations: dict[str, Citation] = field(default_factory=dict)
@@ -272,6 +273,14 @@ class ToolContext:
     def register(self, item: RetrievedItem) -> str:
         locator = normalize_locator(item.locator)
         key = _evidence_key(item, locator)
+        if self.requirement_ledger:
+            from .requirement_ledger import evidence_identity
+
+            identity = evidence_identity(item)
+            if identity is not None:
+                # A previously registered ref cannot represent a different
+                # body, document or other observed location in this turn.
+                key = "exact:" + identity
         existing = self.citations.get(key)
         if existing:
             return existing.ref_id
@@ -356,6 +365,15 @@ def make_executor(
                 return _format_hits(ctx, items, limit=len(items))
 
             if name == "decomposed_search":
+                requirement_capture = None
+
+                def capture_requirements(plan, observations):
+                    nonlocal requirement_capture
+                    requirement_capture = (plan, observations)
+
+                ledger_options = (
+                    {"on_probe_observations": capture_requirements} if ctx.requirement_ledger else {}
+                )
                 subs, items = decomposed_search(
                     ctx.llm,
                     ctx.embeddings,
@@ -368,7 +386,10 @@ def make_executor(
                     on_degraded=ctx.mark_degraded,
                     diverse_evidence=ctx.diverse_evidence,
                     batch_probe_embeddings=ctx.batch_probe_embeddings,
+                    **ledger_options,
                 )
+                if requirement_capture is not None:
+                    return format_decomposed(subs, items, ctx.register, requirements=requirement_capture)
                 return format_decomposed(subs, items, ctx.register)
 
             if name == "graph_search":

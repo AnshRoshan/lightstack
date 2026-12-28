@@ -12,6 +12,7 @@ import re
 
 from ..config import AgentConfig
 from ..providers.llm import LLMProvider
+from ..retrieval.query_expansion import query_expansion_eligible, validate_query_variants
 from ..utils import get_logger
 
 log = get_logger("lightstack.intel")
@@ -44,6 +45,15 @@ Rules:
 
 QUESTION: {question}
 REGISTERED_DATABASES: {databases}"""
+
+EXPANSION_SUFFIX = (
+    "\nFor an unambiguous ordinary hybrid/vector question only, optionally include a "
+    "search_variants JSON array with zero to two additive search queries. Every variant must "
+    "retain every original word in its original order, including negation and relation terms, "
+    "and may add only narrow related search terms. Do not guess facts, substitute entities, "
+    "or propose variants for exact identifiers, quoted text or numeric scope. Variants are "
+    "exploratory search probes, not answers or semantic-equivalence claims."
+)
 
 _AGGREGATE_RE = re.compile(r"\b(how many|total|sum|average|count|revenue|profit|number of)\b", re.I)
 _COMPARE_RE = re.compile(r"\b(compare|versus|\bvs\b|difference between|which changed)\b", re.I)
@@ -138,6 +148,7 @@ def classify(
     cfg: AgentConfig | None = None,
     *,
     allow_fast: bool = True,
+    allow_expansion: bool = True,
 ) -> dict:
     """Structured query understanding; optional exact-rule classifier."""
     if allow_fast:
@@ -148,9 +159,16 @@ def classify(
     if llm is None:
         return out
     dbs = ", ".join(name[:128] for name in (databases or [])[:32]) or "(none)"
+    expansion_requested = (
+        allow_expansion and cfg is not None and cfg.query_intelligence and cfg.query_expansion
+        and query_expansion_eligible(question)
+    )
     try:
+        prompt = CLASSIFY_PROMPT.format(question=question[:2000], databases=dbs)
+        if expansion_requested:
+            prompt += EXPANSION_SUFFIX
         result = llm.chat(
-            [{"role": "user", "content": CLASSIFY_PROMPT.format(question=question[:2000], databases=dbs)}],
+            [{"role": "user", "content": prompt}],
             temperature=0.0,
             max_tokens=300,
         )
@@ -170,6 +188,14 @@ def classify(
             if 1 <= len(clarification) <= 300 and clarification.isprintable():
                 out["needs_clarification"] = True
                 out["clarifying_question"] = clarification
+        if (
+            expansion_requested and out["suggested_mode"] in {"hybrid", "vector"}
+            and not out["needs_clarification"] and out["ambiguity"] == "none"
+            and out["intent"] in {"factual", "research"} and out["complexity"] == "simple"
+        ):
+            plan = validate_query_variants(question, data.get("search_variants"), enabled=True)
+            if len(plan) > 1:
+                out["search_variants"] = list(plan[1:])
     except Exception:
         log.debug("classification unavailable; using heuristic")
     return out

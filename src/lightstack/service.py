@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from threading import Lock, RLock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .agent.runner import AgentRunner
 from .agent.tools import ToolContext
@@ -36,14 +36,18 @@ from .provenance import format_locator
 from .providers.embeddings import EmbeddingProvider, make_embedding_provider
 from .providers.llm import LLMProvider, make_llm_provider, read_stream_result
 from .providers.reranker import Reranker, make_reranker
+from .publication_guard import CorpusPublicationGuard, CorpusRecoveryRequired
 from .stores.graph.base import GraphStore
-from .stores.lexical import LEGACY_PROFILE, TABLE_PROFILE, LexicalStore
+from .stores.lexical import LEGACY_PROFILE, LexicalStore
 from .stores.sql_catalog import SQLCatalog
 from .stores.vector import VectorStore
 from .types import Answer, RetrievedItem
-from .utils import get_logger, sha1
+from .utils import get_logger
 
 log = get_logger("lightstack.service")
+
+if TYPE_CHECKING:
+    from .web.upload_staging import StagedUpload
 
 
 class ServiceBusy(LightStackError):
@@ -74,7 +78,7 @@ _VERDICT_BASE = {"correct": 0.85, "ambiguous": 0.6, "incorrect": 0.3}
 
 
 def _confidence(verdict: str | None, n_citations: int) -> float:
-    """Calibrated-ish answer confidence from evidence grade + citation coverage."""
+    """Uncalibrated heuristic confidence from grade and citation coverage."""
     base = _VERDICT_BASE.get(verdict, 0.5 if verdict is None else 0.3)
     bump = min(n_citations, 4) * 0.03
     return round(min(0.97, max(0.05, base + bump)), 2)
@@ -165,6 +169,7 @@ class LightStack:
         self._memory = None
         self._recall = None
         self._citation_snapshots = CitationSnapshots()
+        self._publication_guard = CorpusPublicationGuard(self.root)
 
     # -- lazy components -------------------------------------------------------
     @property
@@ -268,29 +273,33 @@ class LightStack:
         with self._operation(write=True):
             return self.pipeline.ingest_url(url, depth=depth, max_pages=max_pages, enrich=enrich)
 
-    def index_uploaded_paths(self, uploads: list[tuple[Path, str]]) -> IngestStats:
+    def index_uploaded_paths(
+        self, uploads: list[StagedUpload], *, preview_bindings: dict[str, str] | None = None,
+    ) -> IngestStats:
         """Index an explicit trusted staging lease without publishing server paths."""
         if not self.cfg.runtime.offline:
             raise ConfigError("Upload indexing requires offline runtime policy.")
-        from .ingestion.parsers import parse_file
+        from .web.upload_preview import parse_upload_document, validate_preview_binding
+        from .web.upload_staging import UploadError
 
         with self._operation(write=True):
-            ocr = self.cfg.ocr.options()
             docs = []
             failures = 0
-            for path, source in uploads:
+            bindings = preview_bindings or {}
+            if not set(bindings) <= {upload.token for upload in uploads}:
+                raise UploadError(409, "Preview binding does not belong to this staged batch.")
+            for upload in uploads:
                 try:
-                    kwargs = {"offline": True}
-                    if ocr is not None:
-                        kwargs["ocr_options"] = ocr
-                    if self.cfg.index.lexical_profile == TABLE_PROFILE:
-                        kwargs["table_headers"] = True
-                    doc = parse_file(path, **kwargs)
-                    doc.id, doc.source = 'd' + sha1(source)[:20], source
-                    docs.append(doc)
+                    doc = parse_upload_document(upload.path, upload.source, self.cfg)
                 except Exception as exc:
+                    if upload.token in bindings:
+                        raise UploadError(409, "Staged preview cannot be reproduced; request preview again.") from exc
                     log.warning("staged upload parse failed (%s)", type(exc).__name__)
                     failures += 1
+                    continue
+                if upload.token in bindings:
+                    validate_preview_binding(upload, self.cfg, doc, bindings[upload.token])
+                docs.append(doc)
             if failures:
                 # Do not begin a corpus modification when any input cannot be parsed.
                 return IngestStats(files_seen=len(uploads), failed=failures, errors=["Some staged files could not be parsed."])
@@ -327,6 +336,7 @@ class LightStack:
             parallel_hybrid=self.cfg.agent.parallel_hybrid,
             diverse_evidence=self.cfg.agent.diverse_evidence,
             batch_probe_embeddings=self.cfg.agent.batch_probe_embeddings,
+            requirement_ledger=self.cfg.agent.requirement_ledger,
             offline=self.cfg.runtime.offline,
             prompt_budget=PromptBudget.from_config(self.cfg.llm),
         )
@@ -468,7 +478,12 @@ class LightStack:
     def inspect_citation(self, scope: str, ref: str) -> dict | None:
         """Return the exact bounded excerpt from a completed turn, not a file read."""
         with self._operation():
-            revision = ready_corpus_revision(self.root)
+            try:
+                self._publication_guard.require()
+            except CorpusRecoveryRequired:
+                revision = None
+            else:
+                revision = ready_corpus_revision(self.root)
             citation = self._citation_snapshots.get(scope, ref, revision)
             if citation is not None and ready_corpus_revision(self.root) != revision:
                 raise CitationStale()
@@ -524,6 +539,15 @@ class LightStack:
             session_id = None
 
         try:
+            self._publication_guard.require()
+        except CorpusRecoveryRequired as exc:
+            code = "metadata_filter_unavailable" if metadata_filter is not None else exc.code
+            yield {"type": "error", "code": code, "message": str(exc)}
+            yield {"type": "done", "answer": "", "citations": [], "steps": [],
+                   "error": str(exc), "error_code": code, "retrieval_degraded": True}
+            return
+
+        try:
             self.lexical.validate_profile()
         except LightStackError:
             yield {
@@ -563,13 +587,23 @@ class LightStack:
 
         # ---- adaptive query intelligence (mode=auto only) ----
         exact_identifier = None
+        query_variants: list[str] = []
+        expansion_revision = None
         if mode == "auto" and self.cfg.agent.query_intelligence:
             from .agent.query_intel import classify, fast_classify, resolve_route
+            from .retrieval.query_expansion import MAX_EXPANDED_TOP_K, query_expansion_eligible
 
             classification = fast_classify(question, self.cfg.agent) if not history else None
             if classification is None:
+                if (
+                    self.cfg.agent.query_expansion and session_id is None and not history
+                    and metadata_filter is None and query_expansion_eligible(question)
+                    and (top_k is None or 1 < top_k <= MAX_EXPANDED_TOP_K)
+                ):
+                    expansion_revision = ready_corpus_revision(self.root)
                 classification = classify(
                     self.llm, search_query, list(self.cfg.databases), self.cfg.agent, allow_fast=False,
+                    allow_expansion=expansion_revision is not None,
                 )
             else:
                 exact_identifier = classification.get("exact_identifier")
@@ -599,8 +633,15 @@ class LightStack:
             mode = route
             if exact_identifier is not None:
                 search_query = exact_identifier
+            elif (
+                expansion_revision is not None and mode in {"vector", "hybrid"} and 1 < top_k <= MAX_EXPANDED_TOP_K
+            ):
+                query_variants = classification.get("search_variants", [])
 
-        stateless_cache = use_cache and session_id is None and exact_identifier is None and metadata_filter is None
+        stateless_cache = (
+            use_cache and session_id is None and exact_identifier is None
+            and metadata_filter is None and not query_variants
+        )
         evidence_requested = stateless_cache and self.cfg.cache.evidence_enabled and mode in EVIDENCE_CACHE_MODES
         evidence_revision = ready_corpus_revision(self.root) if evidence_requested else None
         cache_requested = (
@@ -668,6 +709,8 @@ class LightStack:
                 options["exact_identifier"] = exact_identifier
             if metadata_filter is not None:
                 options.update(metadata_filter=metadata_filter, filter_revision=filter_revision)
+            if query_variants:
+                options.update(query_variants=query_variants, expansion_revision=expansion_revision)
             for event in self._stream_direct(question, mode, top_k, search_query, history, **options):
                 if event["type"] == "done":
                     pending_done = event
@@ -876,6 +919,8 @@ class LightStack:
         exact_identifier: str | None = None,
         metadata_filter: MetadataFilter | None = None,
         filter_revision: str | None = None,
+        query_variants: list[str] | None = None,
+        expansion_revision: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         from .agent.tools import ToolContext
 
@@ -885,6 +930,7 @@ class LightStack:
             if self.cfg.agent.hierarchical_context and budget is not None
             and mode in {"lexical", "vector", "hybrid"}
             and exact_identifier is None and metadata_filter is None
+            and not query_variants
             else None
         )
         yield {"type": "start", "mode": mode, "tools": [f"{mode}_retrieval"],
@@ -924,7 +970,10 @@ class LightStack:
                 location = format_locator(item.locator)
                 label = f"{item.source}, {location}" if location else item.source
                 text = item.text if budget is not None else item.text[:2500]
-                supplemental = "Supplemental indexed context: " if item.origin == "context" else ""
+                supplemental = (
+                    "Supplemental indexed context: " if item.origin == "context" else
+                    "Exploratory query-variant evidence (not proof by itself): " if item.origin == "query-expansion" else ""
+                )
                 context_blocks.append(f"[{ref}] {supplemental}{item.title} ({label})\n{text}")
             context_blocks += additional
             context_text = "\n\n".join(context_blocks) if context_blocks else "(nothing retrieved)"
@@ -946,6 +995,8 @@ class LightStack:
                        "error": str(exc), "error_code": exc.code, "retrieval_degraded": True}
                 return
 
+        expansion_result = None
+        expansion_profile = None
         try:
             cached_items = read_evidence() if read_evidence is not None else None
             if cached_items is None:
@@ -954,9 +1005,57 @@ class LightStack:
                     if ready_corpus_revision(self.root) != filter_revision:
                         raise FilterUnavailable("The filtered corpus changed.")
                     exact["metadata_filter"] = metadata_filter
-                items, extra_context = self._retrieve_direct(
-                    search_query or question, mode, top_k, mark_degraded, **exact,
-                )
+                if (
+                    query_variants and expansion_revision is not None and self.cfg.agent.query_expansion
+                    and mode in {"hybrid", "vector"} and exact_identifier is None and metadata_filter is None and not history
+                ):
+                    from .retrieval.query_expansion import (
+                        QUERY_EXPANSION_PROFILE,
+                        retrieve_query_variants,
+                    )
+                    from .retrieval.vector_rag import hybrid_search, semantic_search
+
+                    original_query = search_query or question
+                    enabled = ready_corpus_revision(self.root) == expansion_revision
+                    extra_context = []
+
+                    def probe(query: str, limit: int, report_degraded) -> list[RetrievedItem]:
+                        nonlocal extra_context
+                        if query == original_query:
+                            hits, extra_context = self._retrieve_direct(query, mode, limit, report_degraded)
+                            if extra_context:
+                                report_degraded()
+                        else:
+                            if ready_corpus_revision(self.root) != expansion_revision:
+                                report_degraded()
+                                return []
+                            # Variant probes are exploratory: do not multiply
+                            # expensive reranker calls or perform any extra LLM calls.
+                            if mode == "vector":
+                                hits = semantic_search(
+                                    self.embeddings, self.vector, query, limit, on_degraded=report_degraded,
+                                    diverse_evidence=self.cfg.agent.diverse_evidence,
+                                )
+                            else:
+                                hits = hybrid_search(
+                                    self.embeddings, self.vector, self.lexical, query, limit,
+                                    parallel=self.cfg.agent.parallel_hybrid, on_degraded=report_degraded,
+                                    diverse_evidence=self.cfg.agent.diverse_evidence,
+                                )
+                        if enabled and ready_corpus_revision(self.root) != expansion_revision:
+                            report_degraded()
+                        return hits
+
+                    expansion_result = retrieve_query_variants(
+                        original_query, query_variants, probe, top_k or self.cfg.agent.top_k,
+                        enabled=enabled, on_degraded=mark_degraded,
+                    )
+                    items = expansion_result.items
+                    expansion_profile = QUERY_EXPANSION_PROFILE
+                else:
+                    items, extra_context = self._retrieve_direct(
+                        search_query or question, mode, top_k, mark_degraded, **exact,
+                    )
                 if (
                     capture_evidence is not None and not (degraded or extra_context)
                     and all(item.origin in {"chunk", "page", "lexical", "vector", "hybrid"} for item in items)
@@ -985,6 +1084,10 @@ class LightStack:
                 original_count = len(items)
                 items = budget.select_segments(items, lambda selected: [compose(selected, [], "")[0]])
                 if original_count and not items:
+                    raise PromptBudgetError()
+                if expansion_result is not None and expansion_result.expanded and not any(
+                    item.origin != "query-expansion" for item in items
+                ):
                     raise PromptBudgetError()
                 selected_context = budget.select_segments(
                     extra_context, lambda selected: [compose(items, selected, "")[0]],
@@ -1038,6 +1141,8 @@ class LightStack:
             except Exception:
                 mark_degraded()
         synthesis, refs, citations = compose(items, extra_context, history_block)
+        original_refs = {ref for ref, item in zip(refs, items, strict=True) if item.origin != "query-expansion"}
+        variant_evidence = any(item.origin == "query-expansion" for item in items)
 
         verdict = None
         if self.cfg.agent.evidence_grading and (items or (exact_identifier is None and metadata_filter is None)):
@@ -1060,6 +1165,14 @@ class LightStack:
             "verdict": verdict,
             **({"degraded": True} if degraded else {}),
             **({"evidence_cached": True} if cached_items is not None else {}),
+            **({
+                "query_expansion": {
+                    "profile": expansion_profile,
+                    "queries_used": list(expansion_result.queries_used),
+                    "variant_probes": max(0, len(expansion_result.queries_used) - 1),
+                    "selected_variant_evidence": variant_evidence,
+                },
+            } if expansion_result is not None else {}),
             **({
                 "hierarchy_profile": context_profile, "ranked_count": len(ranked_items),
                 "supplemental_count": len(items) - len(ranked_items),
@@ -1091,8 +1204,12 @@ class LightStack:
         else:
             answer_text, citations, abstained = ground_answer(
                 result.content or "", citations,
-                require_citation=self.cfg.generation.verify_answers or exact_identifier is not None or metadata_filter is not None,
+                require_citation=self.cfg.generation.verify_answers or exact_identifier is not None
+                or metadata_filter is not None or variant_evidence,
             )
+            if variant_evidence and not abstained and not any(citation.ref_id in original_refs for citation in citations):
+                answer_text = "I couldn't ground this answer in the original query's indexed evidence."
+                citations, abstained = [], True
         steps = [{"step": 1, "tool": f"{mode}_retrieval", "args": {"top_k": top_k or self.cfg.agent.top_k}}]
         yield {
             "type": "done",
@@ -1135,6 +1252,11 @@ class LightStack:
                 log.warning("graph stats failed: %s", e)
                 graph_stats = {}
         partial_sources, textless_pages = known_partial_extraction(self.root)
+        try:
+            self._publication_guard.require()
+            recovery_required = False
+        except CorpusRecoveryRequired:
+            recovery_required = True
         return {
             "version": _package_version(),
             "mode": self.cfg.mode,
@@ -1147,6 +1269,7 @@ class LightStack:
             "vector_chunks": self.vector.count(),
             "graph": graph_stats,
             "graph_stale": self._graph_is_stale(),
+            "corpus_recovery_required": recovery_required,
             "known_partial_sources": partial_sources,
             "known_textless_pdf_pages": textless_pages,
             "databases": list(self.cfg.databases.keys()),
