@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .ingestion.table_headers import TableHeaderContext
 
 
 @dataclass(slots=True)
@@ -12,6 +15,7 @@ class DocumentSegment:
 
     text: str
     locator: dict[str, Any]
+    header_context: TableHeaderContext | None = None
 
 
 @dataclass(slots=True)

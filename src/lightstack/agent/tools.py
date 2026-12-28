@@ -252,6 +252,7 @@ class ToolContext:
     strip_refinement: bool = True
     parallel_hybrid: bool = field(default=False, kw_only=True)
     diverse_evidence: bool = field(default=False, kw_only=True)
+    batch_probe_embeddings: bool = field(default=False, kw_only=True)
     prompt_budget: PromptBudget | None = field(default=None, kw_only=True)
     offline: bool = field(default=False, kw_only=True)
     citations: dict[str, Citation] = field(default_factory=dict)
@@ -366,6 +367,7 @@ def make_executor(
                     parallel_hybrid=ctx.parallel_hybrid,
                     on_degraded=ctx.mark_degraded,
                     diverse_evidence=ctx.diverse_evidence,
+                    batch_probe_embeddings=ctx.batch_probe_embeddings,
                 )
                 return format_decomposed(subs, items, ctx.register)
 

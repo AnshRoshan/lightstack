@@ -1,0 +1,1664 @@
+{
+  "dataset": {
+    "schema": "lightstack-multi-evidence/v1",
+    "cases": [
+      {
+        "id": "owned_case_01",
+        "question": "Fictional owned query 1: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-1-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 1
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-1-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 2
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_02",
+        "question": "Fictional owned query 2: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-1-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 1
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-1-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 2
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_03",
+        "question": "Fictional owned query 3: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-1-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 1
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-1-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 2
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_04",
+        "question": "Fictional owned query 4: request unsupported fictional rule.",
+        "no_answer": true,
+        "groups": [],
+        "claims": []
+      },
+      {
+        "id": "owned_case_05",
+        "question": "Fictional owned query 5: request unsupported fictional rule.",
+        "no_answer": true,
+        "groups": [],
+        "claims": []
+      },
+      {
+        "id": "owned_case_06",
+        "question": "Fictional owned query 6: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-1-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 1
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-1-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 2
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_07",
+        "question": "Fictional owned query 7: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-2-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 2
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-2-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 3
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_08",
+        "question": "Fictional owned query 8: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-2-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 2
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-2-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 3
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_09",
+        "question": "Fictional owned query 9: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-2-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 2
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-2-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 3
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_10",
+        "question": "Fictional owned query 10: request unsupported fictional rule.",
+        "no_answer": true,
+        "groups": [],
+        "claims": []
+      },
+      {
+        "id": "owned_case_11",
+        "question": "Fictional owned query 11: request unsupported fictional rule.",
+        "no_answer": true,
+        "groups": [],
+        "claims": []
+      },
+      {
+        "id": "owned_case_12",
+        "question": "Fictional owned query 12: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-2-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 2
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-2-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 3
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_13",
+        "question": "Fictional owned query 13: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-3-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 3
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-3-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 4
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_14",
+        "question": "Fictional owned query 14: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-3-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 3
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-3-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 4
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_15",
+        "question": "Fictional owned query 15: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-3-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 3
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-3-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 4
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_16",
+        "question": "Fictional owned query 16: request unsupported fictional rule.",
+        "no_answer": true,
+        "groups": [],
+        "claims": []
+      },
+      {
+        "id": "owned_case_17",
+        "question": "Fictional owned query 17: request unsupported fictional rule.",
+        "no_answer": true,
+        "groups": [],
+        "claims": []
+      },
+      {
+        "id": "owned_case_18",
+        "question": "Fictional owned query 18: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-3-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 3
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-3-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 4
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_19",
+        "question": "Fictional owned query 19: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-4-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 4
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-4-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 5
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_20",
+        "question": "Fictional owned query 20: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-4-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 4
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-4-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 5
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_21",
+        "question": "Fictional owned query 21: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-4-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 4
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-4-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 5
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_22",
+        "question": "Fictional owned query 22: request unsupported fictional rule.",
+        "no_answer": true,
+        "groups": [],
+        "claims": []
+      },
+      {
+        "id": "owned_case_23",
+        "question": "Fictional owned query 23: request unsupported fictional rule.",
+        "no_answer": true,
+        "groups": [],
+        "claims": []
+      },
+      {
+        "id": "owned_case_24",
+        "question": "Fictional owned query 24: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-4-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 4
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-4-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 5
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_25",
+        "question": "Fictional owned query 25: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-5-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 5
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-5-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 6
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_26",
+        "question": "Fictional owned query 26: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-5-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 5
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-5-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 6
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_27",
+        "question": "Fictional owned query 27: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-5-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 5
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-5-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 6
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "owned_case_28",
+        "question": "Fictional owned query 28: request unsupported fictional rule.",
+        "no_answer": true,
+        "groups": [],
+        "claims": []
+      },
+      {
+        "id": "owned_case_29",
+        "question": "Fictional owned query 29: request unsupported fictional rule.",
+        "no_answer": true,
+        "groups": [],
+        "claims": []
+      },
+      {
+        "id": "owned_case_30",
+        "question": "Fictional owned query 30: compare two labeled policy requirements.",
+        "no_answer": false,
+        "groups": [
+          {
+            "id": "requirement_a",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-5-alpha.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 5
+                }
+              }
+            ]
+          },
+          {
+            "id": "requirement_b",
+            "any_of": [
+              {
+                "scope": "source",
+                "source": "fictional-policy-5-beta.pdf",
+                "locator": {
+                  "kind": "page",
+                  "page": 6
+                }
+              }
+            ]
+          }
+        ],
+        "claims": [
+          {
+            "id": "claim_combined",
+            "statement": "Both fictional labeled requirements must be stated.",
+            "groups": [
+              "requirement_a",
+              "requirement_b"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "observations": [
+    {
+      "id": "owned_case_01",
+      "retrieved": [
+        {
+          "source": "fictional-policy-1-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 1
+          }
+        },
+        {
+          "source": "fictional-policy-1-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 2
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-1-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 1
+          }
+        },
+        {
+          "source": "fictional-policy-1-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 2
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {
+        "claim_combined": "supported"
+      }
+    },
+    {
+      "id": "owned_case_02",
+      "retrieved": [
+        {
+          "source": "fictional-policy-1-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 1
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-1-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 1
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_03",
+      "retrieved": [
+        {
+          "source": "fictional-policy-1-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 1
+          }
+        },
+        {
+          "source": "fictional-policy-1-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 2
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-1-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 1
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {
+        "claim_combined": "missing"
+      }
+    },
+    {
+      "id": "owned_case_04",
+      "retrieved": [],
+      "citations": [],
+      "outcome": "abstained",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_05",
+      "retrieved": [],
+      "citations": [],
+      "outcome": "answered",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_06",
+      "retrieved": [
+        {
+          "source": "fictional-policy-1-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 1
+          }
+        },
+        {
+          "source": "fictional-policy-1-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 2
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-1-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 1
+          }
+        },
+        {
+          "source": "fictional-policy-1-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 2
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_07",
+      "retrieved": [
+        {
+          "source": "fictional-policy-2-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 2
+          }
+        },
+        {
+          "source": "fictional-policy-2-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 3
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-2-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 2
+          }
+        },
+        {
+          "source": "fictional-policy-2-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 3
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {
+        "claim_combined": "supported"
+      }
+    },
+    {
+      "id": "owned_case_08",
+      "retrieved": [
+        {
+          "source": "fictional-policy-2-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 2
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-2-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 2
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_09",
+      "retrieved": [
+        {
+          "source": "fictional-policy-2-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 2
+          }
+        },
+        {
+          "source": "fictional-policy-2-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 3
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-2-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 2
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {
+        "claim_combined": "missing"
+      }
+    },
+    {
+      "id": "owned_case_10",
+      "retrieved": [],
+      "citations": [],
+      "outcome": "abstained",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_11",
+      "retrieved": [],
+      "citations": [],
+      "outcome": "answered",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_12",
+      "retrieved": [
+        {
+          "source": "fictional-policy-2-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 2
+          }
+        },
+        {
+          "source": "fictional-policy-2-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 3
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-2-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 2
+          }
+        },
+        {
+          "source": "fictional-policy-2-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 3
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_13",
+      "retrieved": [
+        {
+          "source": "fictional-policy-3-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 3
+          }
+        },
+        {
+          "source": "fictional-policy-3-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 4
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-3-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 3
+          }
+        },
+        {
+          "source": "fictional-policy-3-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 4
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {
+        "claim_combined": "supported"
+      }
+    },
+    {
+      "id": "owned_case_14",
+      "retrieved": [
+        {
+          "source": "fictional-policy-3-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 3
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-3-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 3
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_15",
+      "retrieved": [
+        {
+          "source": "fictional-policy-3-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 3
+          }
+        },
+        {
+          "source": "fictional-policy-3-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 4
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-3-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 3
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {
+        "claim_combined": "missing"
+      }
+    },
+    {
+      "id": "owned_case_16",
+      "retrieved": [],
+      "citations": [],
+      "outcome": "abstained",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_17",
+      "retrieved": [],
+      "citations": [],
+      "outcome": "answered",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_18",
+      "retrieved": [
+        {
+          "source": "fictional-policy-3-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 3
+          }
+        },
+        {
+          "source": "fictional-policy-3-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 4
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-3-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 3
+          }
+        },
+        {
+          "source": "fictional-policy-3-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 4
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_19",
+      "retrieved": [
+        {
+          "source": "fictional-policy-4-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 4
+          }
+        },
+        {
+          "source": "fictional-policy-4-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 5
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-4-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 4
+          }
+        },
+        {
+          "source": "fictional-policy-4-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 5
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {
+        "claim_combined": "supported"
+      }
+    },
+    {
+      "id": "owned_case_20",
+      "retrieved": [
+        {
+          "source": "fictional-policy-4-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 4
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-4-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 4
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_21",
+      "retrieved": [
+        {
+          "source": "fictional-policy-4-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 4
+          }
+        },
+        {
+          "source": "fictional-policy-4-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 5
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-4-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 4
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {
+        "claim_combined": "missing"
+      }
+    },
+    {
+      "id": "owned_case_22",
+      "retrieved": [],
+      "citations": [],
+      "outcome": "abstained",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_23",
+      "retrieved": [],
+      "citations": [],
+      "outcome": "answered",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_24",
+      "retrieved": [
+        {
+          "source": "fictional-policy-4-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 4
+          }
+        },
+        {
+          "source": "fictional-policy-4-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 5
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-4-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 4
+          }
+        },
+        {
+          "source": "fictional-policy-4-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 5
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_25",
+      "retrieved": [
+        {
+          "source": "fictional-policy-5-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 5
+          }
+        },
+        {
+          "source": "fictional-policy-5-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 6
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-5-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 5
+          }
+        },
+        {
+          "source": "fictional-policy-5-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 6
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {
+        "claim_combined": "supported"
+      }
+    },
+    {
+      "id": "owned_case_26",
+      "retrieved": [
+        {
+          "source": "fictional-policy-5-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 5
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-5-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 5
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_27",
+      "retrieved": [
+        {
+          "source": "fictional-policy-5-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 5
+          }
+        },
+        {
+          "source": "fictional-policy-5-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 6
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-5-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 5
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {
+        "claim_combined": "missing"
+      }
+    },
+    {
+      "id": "owned_case_28",
+      "retrieved": [],
+      "citations": [],
+      "outcome": "abstained",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_29",
+      "retrieved": [],
+      "citations": [],
+      "outcome": "answered",
+      "claim_states": {}
+    },
+    {
+      "id": "owned_case_30",
+      "retrieved": [
+        {
+          "source": "fictional-policy-5-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 5
+          }
+        },
+        {
+          "source": "fictional-policy-5-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 6
+          }
+        }
+      ],
+      "citations": [
+        {
+          "source": "fictional-policy-5-alpha.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 5
+          }
+        },
+        {
+          "source": "fictional-policy-5-beta.pdf",
+          "locator": {
+            "kind": "page",
+            "page": 6
+          }
+        }
+      ],
+      "outcome": "answered",
+      "claim_states": {}
+    }
+  ]
+}

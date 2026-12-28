@@ -164,11 +164,51 @@ Local logical backup (v1): stop every index writer and close other indexing sess
 
 Optional `embedding.reuse_enabled: true` stores a bounded local SQLite cache keyed by exact embedding input, declared embedding profile and vector dimension. It is ingestion-only, validates finite vectors, and stores derived vector values but not raw text. Reset if model weights change under an unchanged model alias; this is not artifact attestation. Resetting the index removes this cache. In an actual local 100-page synthetic PDF fixture with a deterministic non-semantic embedding provider, editing one page reduced embedding inputs from 100 to 1. All persisted vector bytes and 36 query/mode rank-and-locator comparisons matched a full fresh rebuild; this measures reuse correctness, not real-model speed.
 
-`index.lexical_profile: unicode-nfc-v1` is an opt-in combining-mark-aware lexical analyzer with NFC derived searchable fields. Raw text and exact identifier lookup remain unchanged. A mismatched persisted schema requires explicit reset/reindex; the default remains `legacy-v1`. This is not universal multilingual segmentation (CJK/Thai dictionary segmentation remains unqualified).
+`index.lexical_profile: unicode-nfc-v1` is an opt-in combining-mark-aware lexical analyzer with NFC derived searchable fields. Raw text and exact identifier lookup remain unchanged. A mismatched persisted schema requires explicit reset/reindex; the default remains `legacy-v1`. This is not universal multilingual segmentation (CJK/Thai dictionary segmentation remains unqualified). The separate opt-in `unicode-table-v1` profile additionally indexes observed XLSX sheet names and low-boost header ranking hints. CSV uses a documented first complete unique textual record convention; XLSX requires an explicitly declared table and matching observed header cells. Raw row evidence and exact locators are unchanged; a header-only hit is a ranking hint, not proof of column meaning. Cite the actual header separately. Ambiguous/mixed rows receive no table header context.
 
 Optional `rerank.max_candidates` (2–1000) limits the expensive ranked prefix per invocation, not an entire agent turn; preserves the original tail and exact original ranking on degradation. `agent.diverse_evidence: true` uses bounded, rank-only selection to deprioritize provably redundant evidence at the same observed locator while preserving distinct passages. Both are opt-in quality/latency tradeoffs.
 
 Studio file staging is disabled by default. Enable `server.uploads_enabled` with strict offline runtime policy for explicit file selection/drop, stage, then index approval. Upload limits are configurable. A private, exclusive staging directory is cleaned on normal shutdown; after a crash the operator must stop all servers and inspect/clear the managed staging area before enabling uploads again. Duplicate exact bytes and filename share indexed identity; changed bytes are separate indexed documents. The initial upload path does not perform graph extraction or enrichment.
+
+## Compare retrieval profiles locally
+
+Run a paired retrieval-only matrix over one **unchanged, healthy, ready index**. Stop all writers first and configure `mode: local` plus `runtime.offline: true`. The experiment file uses opaque unique case IDs and exact indexed chunk/document identities (an optional structured locator can further qualify an expected passage):
+
+```yaml
+cases:
+  - id: case_001
+    question: "your local test question"
+    expected:
+      - doc_id: exact-indexed-document-id
+        chunk_id: exact-indexed-chunk-id
+        # locator: {kind: page, page: 2}
+```
+
+```powershell
+# Compare two lexical profiles without loading any model:
+lightstack retrieval-experiment ./experiment.yaml --profile lexical --profile lexical_diverse --baseline lexical --writers-stopped
+
+# All seven retrieval variants require a preprovisioned in-process local embedding model:
+lightstack retrieval-experiment ./experiment.yaml --writers-stopped
+```
+
+The persisted lexical profile may be `legacy-v1`, `unicode-nfc-v1`, or `unicode-table-v1`; all variants use the same qualified index configuration. The default report is aggregate JSON only: hit-rate, first relevant reciprocal rank, all-labeled-evidence recall, all-evidence success, paired quality deltas against the declared baseline and separate p50/p95 latency observations. It contains no case IDs, prompts, evidence IDs, source paths, snippets or source hashes. Up to 64 cases, 32 expected identities per case and a cutoff of 64 are supported; stale labels, invalid profiles, changed revisions or degraded/incomplete runs fail instead of producing selectively reported scores. Lexical-only variants do not access embeddings; dense variants accept only offline in-process embeddings (no remote or local API calls). There is no answer generation, judge, reranking or automated quality claim. Timings are mixed warm/cold observations, not a speed guarantee.
+
+## Score multi-evidence golden annotations
+
+The separate local `score-evidence` command reads one explicit, bounded JSON annotation bundle (up to 2 MiB). It scores supplied labels and observations without opening an index, retrieving documents, generating answers, contacting a model, or invoking a judge. The existing `lightstack eval` golden format is unchanged.
+
+```powershell
+lightstack score-evidence ./tests/fixtures/multi_evidence_v1.json
+```
+
+The bundled example contains 30 fictional owned annotated cases; a real evaluation requires your own labeled expectations and observed retrieval/citation/outcome records. Use `dataset.schema: lightstack-multi-evidence/v1`, `dataset.cases`, and an exactly corresponding `observations` list. A case has a unique opaque `id`, `question`, explicit `no_answer`, required evidence `groups` (each with an `id` and `any_of` alternatives) and optional `claims` labels. Evidence alternatives use exact `scope: source` with a source identity or `scope: chunk` with both document and chunk IDs. Optional canonical `locator` qualifies the identity. Each observation has the matching `id`, ordered `retrieved`, `citations`, explicit `outcome` (`answered`, `abstained`, `failed`, or `unscored`) and optionally populated `claim_states` mapping. See the fixture for the exact JSON structure.
+
+Each distinct observed passage can satisfy at most one required group. Requirement recall and MRR use the number of scored required groups; unknown identity-scope groups are counted separately. All-required recall uses cases whose complete coverage is determinable (including definite failures). An expected exact locator that is absent or wrong on an otherwise comparable source/chunk is a **miss**, not a match; when an observation lacks the source or chunk identity needed to compare its label at all, that label may remain unscored. Citation precision uses only comparable citations, with unscored citations counted separately. Abstention accuracy uses explicitly answered/abstained no-answer cases; failed/unscored outcomes are not silently scored. Missing claim annotations stay unscored, and structural evidence coverage is not semantic correctness. The default JSON report contains only counts, aggregate metrics and diagnosis categories, never query text, case/evidence IDs, source paths, citation snippets or raw claims.
+
+Explicit metadata filters are available for lexical, vector or hybrid retrieval only. Select exact indexed document IDs and optionally a validated observed location range in Studio. The scoped query is stateless and bypasses shared answer/evidence caches; partial or inconsistent native prefilter scope is refused instead of silently post-filtering a top-k. These are retrieval predicates, not authorization/ACLs.
+
+`agent.batch_probe_embeddings: true` batches validated decomposed retrieval probes before worker execution, preserving the existing independent lexical paths and fusion. Invalid attempted batches degrade to lexical-only without retrying each embedding; evidence is marked degraded. `agent.hierarchical_context: true` (direct lexical/vector/hybrid only) requires a configured prompt budget and stable ready generation. It adds separately labeled, exactly verified indexed neighbor/parent context only after ranked evidence and history fit, with bounded claims/bytes. Exact identifiers, filtered queries, degraded or unstable corpora bypass expansion. No agent-tool expansion or inferred parent location.
 
 ## Run the tests
 

@@ -22,6 +22,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ..citation_inspection import CitationStale
 from ..config import ServerConfig
+from ..metadata_filters import MetadataFilter
 from ..service import ALL_MODES, LightStack, ServiceBusy
 from ..utils import get_logger
 from .upload_staging import UPLOAD_EXTENSIONS, UploadError, UploadStaging
@@ -30,6 +31,7 @@ log = get_logger("lightstack.web")
 
 _QUERY_ERROR = "Query failed. Check the local server logs."
 _BUSY_ERROR = "The index is busy. Retry after the current operation finishes."
+_FILTER_ERROR = "Metadata-filtered retrieval unavailable. Narrow the filter or check index readiness."
 _PUBLIC_API = frozenset({"/api/docs", "/api/modes"})
 
 
@@ -40,6 +42,7 @@ class QueryRequest(BaseModel):
     use_cache: bool = True
     session_id: str | None = Field(default=None, max_length=128)
     inspect_citations: bool = False
+    metadata_filter: MetadataFilter | None = None
 
 
 IndexPath = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
@@ -361,21 +364,28 @@ def create_app(service: LightStack | None = None) -> FastAPI:
     def query(req: QueryRequest) -> StreamingResponse:
         if req.mode.lower() not in ALL_MODES or not req.question.strip():
             raise HTTPException(422, "valid mode and nonempty question required")
+        if req.metadata_filter is not None and req.mode.lower() not in {"lexical", "vector", "hybrid"}:
+            raise HTTPException(422, "Metadata filters require explicit lexical, vector, or hybrid mode.")
 
         def sse():
+            filter_options = {"metadata_filter": req.metadata_filter} if req.metadata_filter is not None else {}
             events = svc.stream_query(
                 req.question, mode=req.mode, top_k=req.top_k,
                 use_cache=req.use_cache, session_id=req.session_id,
                 inspect_citations=req.inspect_citations,
+                **filter_options,
             )
             try:
                 for event in events:
                     if event.get("type") == "error":
-                        event = {"type": "error", "message": _QUERY_ERROR}
+                        event = (
+                            {"type": "error", "code": "metadata_filter_unavailable", "message": _FILTER_ERROR}
+                            if event.get("code") == "metadata_filter_unavailable" else {"type": "error", "message": _QUERY_ERROR}
+                        )
                     elif event.get("type") == "done" and event.get("error"):
                         event = {
                             "type": "done", "answer": "", "citations": [], "steps": [],
-                            "error": _QUERY_ERROR,
+                            "error": _FILTER_ERROR if event.get("code") == "metadata_filter_unavailable" else _QUERY_ERROR,
                         }
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
             except ServiceBusy:

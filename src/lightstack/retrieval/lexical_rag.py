@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from ..metadata_filters import MetadataFilter
 from ..provenance import normalize_locator
 from ..providers.reranker import rerank_or_original
 from ..types import RetrievedItem
@@ -42,6 +43,7 @@ def search_chunks(
     *,
     on_degraded: Callable[[], None] | None = None,
     diverse_evidence: bool = False,
+    metadata_filter: MetadataFilter | None = None,
 ) -> list[RetrievedItem]:
     if top_k <= 0 or not query.strip():
         return []
@@ -49,7 +51,8 @@ def search_chunks(
         max(top_k * 3, 20) if reranker is not None
         else diversity_candidate_window(top_k, enabled=diverse_evidence)
     )
-    items = _chunk_items(lexical_store.search(query, kind="chunk", top_k=limit))
+    options = {"metadata_filter": metadata_filter} if metadata_filter is not None else {}
+    items = _chunk_items(lexical_store.search(query, kind="chunk", top_k=limit, **options))
     ranked = rerank_or_original(reranker, query, items, on_degraded=on_degraded)
     return select_diverse_evidence(
         ranked, top_k, enabled=diverse_evidence and (reranker is None or ranked is not items),
