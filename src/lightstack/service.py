@@ -698,6 +698,19 @@ class LightStack:
             self._publication_guard.require()
             return inspect_sources(self.root)
 
+    def preview_indexed_removal(
+        self, document_id: str, *, expected_revision: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect exact removal preconditions under the local read gate; never delete."""
+        from .indexed_removal import preview_indexed_removal
+
+        with self._operation():
+            return preview_indexed_removal(
+                self.root, document_id, expected_revision=expected_revision,
+                graph_enabled=self.cfg.graph.enabled, graph_backend=self.cfg.graph.backend,
+                writers_stopped=True,
+            )
+
     def _collection_store(self):
         from .document_collections import CollectionUnavailable, DocumentCollections
 

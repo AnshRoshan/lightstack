@@ -281,6 +281,36 @@ def index_doctor_command(
         raise typer.Exit(1)
 
 
+@app.command("index-remove-preview")
+def index_remove_preview_command(
+    document_id: str = typer.Argument(..., help="Exact indexed document ID"),
+    expected_revision: str | None = typer.Option(None, "--expected-revision", help="Exact ready revision"),
+    writers_stopped: bool = typer.Option(False, "--writers-stopped", help="Confirm all writers are stopped"),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Inspect removal preconditions, without deleting or authorizing anything."""
+    from .config import load_config
+    from .errors import ConfigError
+    from .indexed_removal import RemovalPreviewUnavailable, preview_indexed_removal
+
+    try:
+        cfg = load_config(_effective_config(config))
+        report = preview_indexed_removal(
+            cfg.resolved_root(), document_id, expected_revision=expected_revision,
+            graph_enabled=cfg.graph.enabled, graph_backend=cfg.graph.backend,
+            writers_stopped=writers_stopped,
+        )
+    except RemovalPreviewUnavailable as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from None
+    except (ConfigError, OSError, ValueError, TypeError):
+        typer.echo("Indexed removal preview configuration is unavailable.", err=True)
+        raise typer.Exit(2) from None
+    typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
+    if report["state"] != "eligible_for_review":
+        raise typer.Exit(1)
+
+
 @app.command("ann-status")
 def ann_status_command(config: Path | None = typer.Option(None, "--config", "-c", hidden=True)):
     """Read local ANN eligibility; never load a model or build an index."""
@@ -317,6 +347,7 @@ def index_backup_command(
     config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
     root: Path | None = typer.Option(None, "--root", help="Explicit local index directory"),
     writers_stopped: bool = typer.Option(False, "--writers-stopped", help="Confirm all index writers are stopped"),
+    version: int = typer.Option(1, "--version", help="Logical backup version (1 or 2)"),
 ):
     """Export committed lexical/vector evidence to a new sensitive local archive."""
     from .config import load_config
@@ -324,7 +355,7 @@ def index_backup_command(
 
     directory = root if root is not None else load_config(_effective_config(config)).resolved_root()
     try:
-        result = export_index_backup(directory, destination, writers_stopped=writers_stopped)
+        result = export_index_backup(directory, destination, writers_stopped=writers_stopped, version=version)
     except BackupError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from None
@@ -348,7 +379,7 @@ def index_backup_verify_command(
 
 @app.command("index-backup-restore")
 def index_backup_restore_command(
-    archive: Path = typer.Argument(..., help="Verified local v1 logical ZIP"),
+    archive: Path = typer.Argument(..., help="Verified local v1/v2 logical ZIP"),
     destination: Path = typer.Argument(..., help="New nonexistent local index directory"),
     writers_stopped: bool = typer.Option(False, "--writers-stopped", help="Confirm all index writers are stopped"),
 ):
@@ -429,6 +460,21 @@ def score_calibration_command(
     try:
         report = score_calibration_file(fixture)
     except CalibrationError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
+
+
+@app.command("score-citation-fidelity")
+def score_citation_fidelity_command(
+    bundle: Path = typer.Argument(..., help="Explicit local citation fidelity JSON bundle"),
+):
+    """Audit literal citation excerpts against supplied extracted spans; no model or source-file reads."""
+    from .eval.citation_fidelity import CitationFidelityError, score_citation_fidelity_file
+
+    try:
+        report = score_citation_fidelity_file(bundle)
+    except CitationFidelityError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from None
     typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
@@ -818,6 +864,43 @@ def table_stat_command(
         result = table_stat(file, column=column, operation=operation, sheet=sheet, cell_range=cell_range)
     except TableError as exc:
         typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from None
+    typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+
+
+@app.command("indexed-table-stat")
+def indexed_table_stat_command(
+    document_id: str = typer.Argument(..., help="Exact local indexed table document ID"),
+    revision: str = typer.Option(..., "--revision", help="Explicit current ready publication revision"),
+    column: str = typer.Option(..., "--column", help="Exact column header"),
+    operation: str = typer.Option(..., "--operation", help="COUNT | SUM | MIN | MAX | AVG"),
+    sheet: str | None = typer.Option(None, "--sheet", help="Exact worksheet (XLSX only)"),
+    cell_range: str | None = typer.Option(None, "--range", help="Rectangle including header"),
+    config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
+):
+    """Compute exact local source arithmetic at an explicit indexed revision."""
+    from .as_of_query import _committed_manifest
+    from .config import load_config
+    from .indexed_table_stat import indexed_table_stat
+    from .service import LightStack
+    from .tables import TableError
+
+    try:
+        cfg = load_config(_effective_config(config))
+        # Refuse a missing or stale root before any lazy service constructor
+        # can create directories. Admission is repeated under the read gate.
+        ready, _ = _committed_manifest(cfg.resolved_root())
+        if ready != revision:
+            raise TableError("selected indexed table revision is stale")
+        result = indexed_table_stat(
+            LightStack(cfg), document_id, expected_revision=revision,
+            column=column, operation=operation, sheet=sheet, cell_range=cell_range,
+        )
+    except TableError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from None
+    except Exception:
+        typer.echo("exact indexed table arithmetic is unavailable", err=True)
         raise typer.Exit(2) from None
     typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
 

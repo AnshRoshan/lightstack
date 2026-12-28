@@ -176,6 +176,14 @@ def _aggregate(values: list[dict[str, float]]) -> dict[str, float]:
     return {key: round(statistics.mean(row[key] for row in values), 6) for key in metric_keys}
 
 
+def _require_exact_profile(service: LightStack) -> None:
+    # The matrix compares these exact-native retrieval profiles only. An
+    # opted-in ANN derivative may alter candidate sets even at one unchanged
+    # corpus revision and must not be silently benchmarked as dense/serial.
+    if service.cfg.index.ann_enabled is not False:
+        raise MatrixError("experiment requires exact retrieval; disable index.ann_enabled")
+
+
 def run_experiment_matrix(
     service: LightStack,
     cases: list[dict[str, Any]],
@@ -201,6 +209,7 @@ def run_experiment_matrix(
         raise MatrixError("invalid declared experiment profiles, baseline or cutoff")
     if not service.cfg.runtime.offline or service.cfg.mode.lower() != "local":
         raise MatrixError("experiment requires explicit offline local runtime")
+    _require_exact_profile(service)
     ready = _publication(service.root)
     doctor = inspect_index(service.root)
     if doctor["status"] != "healthy" or not doctor["counts"]["expected_chunks"]:
@@ -225,6 +234,7 @@ def run_experiment_matrix(
         except LightStackError as exc:
             raise MatrixError("experiment embedding profile does not match committed corpus") from exc
     _check_expected(service, cases)
+    _require_exact_profile(service)
     if _publication(service.root) != ready:
         raise MatrixError("corpus changed during experiment preparation")
     scores = {variant: [None] * len(cases) for variant in variants}
@@ -235,6 +245,7 @@ def run_experiment_matrix(
         start_at = index % len(variants)
         order = [*variants[start_at:], *variants[:start_at]]
         for variant in order:
+            _require_exact_profile(service)
             degraded = False
 
             def on_degraded() -> None:
@@ -253,6 +264,7 @@ def run_experiment_matrix(
             except Exception as exc:
                 raise MatrixError("experiment retrieval failed; incomplete matrix refused") from exc
             latencies[variant].append(duration * 1000)
+            _require_exact_profile(service)
             if _publication(service.root) != ready:
                 raise MatrixError("corpus changed during paired experiment")
             if (
@@ -283,6 +295,7 @@ def run_experiment_matrix(
                 "p95_nearest_rank": round(ms[math.ceil(len(ms) * 0.95) - 1], 3),
             },
         }
+    _require_exact_profile(service)
     return {
         "status": "complete",
         "cases": len(cases),

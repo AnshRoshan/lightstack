@@ -1,4 +1,4 @@
-"""Restore verified v1 logical evidence into a new local index, never overwrite."""
+"""Restore verified logical evidence into a new local index, never overwrite."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import numpy as np
 
 from .cache import mark_corpus_revision
 from .index_backup import (
+    _FORMAT_V2,
     MAX_BACKUP_BYTES,
     MAX_METADATA_BYTES,
     MAX_ROW_BYTES,
@@ -22,8 +23,10 @@ from .index_backup import (
     _json,
     _lexical_rows,
     _manifest_members,
+    _native_lexical_profile,
     _payload,
     _validate_membership,
+    _validate_v2_evidence,
     _vector_rows,
     verify_index_backup,
 )
@@ -129,8 +132,9 @@ def _rows(stream):
         yield row
 
 
-def _restore_member(root: Path, archive: zipfile.ZipFile, kind: str, max_bytes: int):
-    store = LexicalStore(root, profile=LEGACY_PROFILE) if kind == "lexical" else VectorStore(root)
+def _restore_member(root: Path, archive: zipfile.ZipFile, kind: str, max_bytes: int, *,
+                    lexical_profile: str = LEGACY_PROFILE, manifest_rows: list[dict] | None = None):
+    store = LexicalStore(root, profile=lexical_profile) if kind == "lexical" else VectorStore(root)
     batch: list[dict] = []
     size = 0
 
@@ -155,15 +159,19 @@ def _restore_member(root: Path, archive: zipfile.ZipFile, kind: str, max_bytes: 
         size += len(encoded)
 
     with archive.open(f"{kind}.jsonl", "r") as source:
-        result = _payload(_rows(source), kind, write, max_bytes=max_bytes)
+        result = _payload(_rows(source), kind, write, max_bytes=max_bytes, manifest_rows=manifest_rows)
     flush()
+    if kind == "lexical" and manifest_rows is not None and result[0]["rows"] == 0:
+        # V2 explicitly binds the persisted lexical schema even after deleting
+        # all active chunks. An empty restore must retain that profile too.
+        store._open()
     return result
 
 
 def restore_index_backup(
     archive_path: Path, destination: Path, *, writers_stopped: bool = False,
 ) -> dict[str, Any]:
-    """Create one fresh v1 legacy lexical/vector index from a verified local ZIP.
+    """Create one fresh supported lexical/vector index from a verified local ZIP.
 
     The output never includes models, configuration, graph data or source
     files. The caller must explicitly confirm quiescence; this is not a
@@ -198,7 +206,10 @@ def restore_index_backup(
             with zipfile.ZipFile(snapshot, "r") as archive:
                 metadata = json.loads(archive.read("backup.json"))
                 manifest = archive.read("manifest.jsonl")
-                expected, manifest_rows = _manifest_members(manifest)
+                format = metadata["format"]
+                expected, manifest_rows = _manifest_members(manifest, format=format)
+                rows_v2 = manifest_rows if format == _FORMAT_V2 else None
+                lexical_profile = metadata["lexical_profile"] if rows_v2 is not None else LEGACY_PROFILE
                 # Require the journal grammar this version of the reader and
                 # writer actually admit, not merely the historical ZIP grammar.
                 require_ready_writer_manifest(manifest)
@@ -227,11 +238,15 @@ def restore_index_backup(
                 states = {}
                 remaining = MAX_BACKUP_BYTES - len(manifest) - len(archive.read("cache-revision"))
                 for kind in ("lexical", "vector"):
-                    member, observed[kind], states[kind] = _restore_member(target, archive, kind, remaining)
+                    options = {"lexical_profile": lexical_profile, "manifest_rows": rows_v2} if rows_v2 is not None else {}
+                    member, observed[kind], states[kind] = _restore_member(target, archive, kind, remaining, **options)
                     if _json(member) != _json(metadata["members"][f"{kind}.jsonl"]):
                         raise BackupError("verified archive member changed during restore")
                     remaining -= member["bytes"]
                 _validate_membership(expected, states["lexical"], states["vector"])
+                marker = archive.read("cache-revision")
+                if rows_v2 is not None:
+                    _validate_v2_evidence(rows_v2, states["lexical"], states["vector"], marker)
                 if states["vector"]["dimension"] != metadata["dimension"]:
                     raise BackupError("restored vector dimension differs from verified backup")
             if _snapshot_fingerprint(snapshot) != fingerprint:
@@ -240,11 +255,22 @@ def restore_index_backup(
             # Re-read the actual native stores. Their row order may differ, but
             # every canonical logical row (including vector values) must match.
             native_states = {}
-            for kind, rows in (("lexical", _lexical_rows), ("vector", _vector_rows)):
-                member, digest, native_states[kind] = _payload(rows(target), kind)
+
+            def lexical_rows(path):
+                return _lexical_rows(path, profile=lexical_profile, strict=True) if rows_v2 is not None else _lexical_rows(path)
+
+            def vector_rows(path):
+                return _vector_rows(path, strict=True) if rows_v2 is not None else _vector_rows(path)
+
+            for kind, rows in (("lexical", lexical_rows), ("vector", vector_rows)):
+                member, digest, native_states[kind] = _payload(rows(target), kind, manifest_rows=rows_v2)
                 if digest != observed[kind] or member["rows"] != metadata["members"][f"{kind}.jsonl"]["rows"]:
                     raise BackupError("rebuilt native index does not match verified logical rows")
             _validate_membership(expected, native_states["lexical"], native_states["vector"])
+            if rows_v2 is not None:
+                if _native_lexical_profile(target) != lexical_profile:
+                    raise BackupError("rebuilt native lexical profile differs")
+                _validate_v2_evidence(rows_v2, native_states["lexical"], native_states["vector"], marker)
             if native_states["vector"]["dimension"] != metadata["dimension"]:
                 raise BackupError("rebuilt native vector dimension differs")
             diagnostic = inspect_index(target)
