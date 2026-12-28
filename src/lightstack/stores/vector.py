@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,14 @@ from ..errors import StoreError
 from ..metadata_filters import MAX_METADATA_SCAN, FilterUnavailable, MetadataFilter, eligible_ids
 from ..provenance import locator_from_meta
 from ..utils import get_logger
+from .ann_profile import (
+    MIN_ANN_ROWS,
+    AnnUnavailable,
+    build_owned_ann,
+    decide_ann,
+    prepare_vector_query,
+    resolve_ann_corpus,
+)
 
 log = get_logger("lightstack.vector")
 
@@ -23,10 +33,38 @@ def _literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _valid_ann_rows(rows: object, expected: int) -> bool:
+    if not isinstance(rows, list) or len(rows) != expected:
+        return False
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return False
+        identity, distance = row.get("id"), row.get("_distance")
+        if (
+            not isinstance(identity, str) or not identity or identity in seen
+            or any(not isinstance(row.get(field), str) for field in ("doc_id", "source", "title", "text"))
+            or isinstance(distance, bool) or not isinstance(distance, (int, float))
+            or not math.isfinite(distance) or distance < 0
+        ):
+            return False
+        seen.add(identity)
+    return True
+
+
 class VectorStore:
-    def __init__(self, root: Path):
+    def __init__(
+        self, root: Path, *, ann_enabled: bool | Callable[[], bool] = False,
+        ann_embedding_identity: Callable[[], tuple[str | None, int | None]] | None = None,
+    ):
         self.dir = Path(root) / "vector"
         self._table = None
+        self._ann_enabled = ann_enabled
+        self._ann_embedding_identity = ann_embedding_identity
+
+    def _ann_is_enabled(self) -> bool:
+        value = self._ann_enabled() if callable(self._ann_enabled) else self._ann_enabled
+        return value is True
 
     # -- meta ----------------------------------------------------------------
     @property
@@ -142,18 +180,60 @@ class VectorStore:
     def search(
         self, vector: np.ndarray, top_k: int = 10, *, metadata_filter: MetadataFilter | None = None,
     ) -> list[dict[str, Any]]:
-        if top_k <= 0 or self.count() == 0:
+        if top_k <= 0:
+            return []
+        row_count = self.count()
+        if row_count == 0:
             return []
         vec = np.asarray(vector, dtype=np.float32)
         if vec.ndim != 1 or not vec.size or not np.isfinite(vec).all():
             raise StoreError("query vector must be a finite nonempty one-dimensional array")
-        query = self._table.search(vec)
+        profile, dimension = None, None
+        ann_enabled = self._ann_is_enabled()
+        if ann_enabled and metadata_filter is None and row_count < MIN_ANN_ROWS:
+            log.info("ANN query uses exact fallback: corpus_below_ann_floor")
+            ann_enabled = False
+        if ann_enabled and metadata_filter is None:
+            try:
+                scope = resolve_ann_corpus(self.dir.parent, self._table)
+                if self._ann_embedding_identity is not None:
+                    profile, dimension = self._ann_embedding_identity()
+                if (
+                    profile != scope.embedding_profile or type(dimension) is not int
+                    or dimension != scope.dimension or dimension != vec.size
+                ):
+                    profile, dimension = None, None
+            except AnnUnavailable:
+                # An unverified profile is never promoted to approximate search.
+                log.info("ANN query uses exact fallback: corpus_scope_unverified")
+                ann_enabled = False
+            except Exception:
+                log.info("ANN query uses exact fallback: embedding_identity_unverified")
+                ann_enabled = False
+        query, decision = prepare_vector_query(
+            self._table, vec, self.dir.parent,
+            ann_enabled=ann_enabled, filtered=metadata_filter is not None,
+            embedding_profile=profile, expected_dimension=dimension,
+        )
+        if ann_enabled and metadata_filter is None and not decision.use_ann:
+            log.info("ANN query uses exact fallback: %s", decision.reason)
         if metadata_filter is not None:
             predicates, ids = self._metadata_constraints(metadata_filter)
             if ids is not None and not ids:
                 return []
             query = query.where(" AND ".join(predicates), prefilter=True)
-        results = query.limit(top_k).to_list()
+        try:
+            results = query.limit(top_k).to_list()
+            if decision.use_ann and not _valid_ann_rows(results, min(row_count, top_k)):
+                raise AnnUnavailable("Approximate query returned incomplete or invalid native rows.")
+        except Exception:
+            if not decision.use_ann:
+                raise
+            # A verified derivative can still fail to execute or return too
+            # few rows. Retry once exhaustively with the identical embedding.
+            log.info("ANN query uses exact fallback: native_query_failed_or_incomplete")
+            exact, _ = prepare_vector_query(self._table, vec, self.dir.parent)
+            results = exact.limit(top_k).to_list()
         out = []
         for r in results:
             dist = float(r.pop("_distance"))
@@ -163,6 +243,46 @@ class VectorStore:
                 raise FilterUnavailable("The vector index could not honor the metadata filter.")
             out.append(r)
         return out
+
+    def ann_status(self) -> dict[str, Any]:
+        """Inspect derivative readiness, not actual-provider or recall qualification."""
+        table = self._open_existing()
+        enabled = self._ann_is_enabled()
+        reason, ready, probes = "no_vector_corpus", False, None
+        if table is not None:
+            try:
+                scope = resolve_ann_corpus(self.dir.parent, table)
+                if scope.row_count < MIN_ANN_ROWS:
+                    reason = "corpus_below_ann_floor"
+                else:
+                    decision = decide_ann(
+                        table, self.dir.parent, enabled=True, embedding_profile=scope.embedding_profile,
+                        expected_dimension=scope.dimension,
+                    )
+                    reason, ready, probes = decision.reason, decision.use_ann, decision.nprobes
+            except AnnUnavailable:
+                reason = "corpus_scope_unverified"
+        return {
+            "enabled": enabled,
+            "derivative_ready": ready,
+            "reason": reason if enabled else "disabled",
+            "derivative_reason": reason,
+            "nprobes": probes,
+            "provider_identity": "checked_at_query",
+            "scope": "unfiltered_dense_only",
+        }
+
+    def build_ann(self, *, partitions: int = 8, nprobes: int = 4) -> dict[str, Any]:
+        """Explicit native derivative creation from already indexed vectors only."""
+        table = self._open_existing()
+        if table is None:
+            raise AnnUnavailable("ANN build requires an existing vector corpus.")
+        scope = resolve_ann_corpus(self.dir.parent, table)
+        build_owned_ann(
+            table, self.dir.parent, embedding_profile=scope.embedding_profile,
+            expected_dimension=scope.dimension, partitions=partitions, nprobes=nprobes,
+        )
+        return self.ann_status()
 
     def _metadata_constraints(self, metadata_filter: MetadataFilter):
         predicates = []

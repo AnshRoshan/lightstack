@@ -36,7 +36,7 @@ llm:
   base_url: null            # e.g. http://localhost:11434/v1 for Ollama, or vLLM/LM Studio
   temperature: 0.2
   max_tokens: 2048
-  context_window_tokens: null  # optional conservative total main agent/synthesis budget
+  context_window_tokens: null  # optional conservative prompt + actual per-call completion budget (all LLM calls)
 
 rerank:
   provider: auto            # auto -> cross-encoder in local/hybrid, none in cloud
@@ -90,6 +90,7 @@ index:
   capture_source_receipts: false  # exact parser-byte snapshot for optional source reconciliation
   capture_cross_references: false # narrow complete raw Markdown certificates; requires source receipts
   document_collections_enabled: false # local versioned retrieval scopes, not ACLs
+  ann_enabled: false          # explicit ann-build required; filtered or stale corpus always exact
 
 server:
   host: 127.0.0.1

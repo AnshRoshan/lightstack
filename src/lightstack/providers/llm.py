@@ -286,14 +286,18 @@ def make_llm_provider(cfg, *, offline: bool = False) -> LLMProvider:
     """cfg: resolved LLMConfig."""
     import os
 
+    from .budgeted_llm import enforce_prompt_budget
+
     if offline and cfg.provider not in {"ollama", "openai-compatible"}:
         raise ProviderError("offline runtime requires a local LLM")
     if cfg.provider in ("openai", "openai-compatible"):
         base = cfg.base_url or ("https://api.openai.com/v1" if cfg.provider == "openai" else None)
         key = os.environ.get("OPENAI_API_KEY") if (cfg.provider == "openai" or "api.openai.com" in (base or "")) else os.environ.get("OPENAI_API_KEY", "not-needed")
-        return OpenAICompatLLM(cfg.model, base, "not-needed" if offline else key, provider_name=cfg.provider, offline=offline)
-    if cfg.provider == "ollama":
-        return OpenAICompatLLM(cfg.model, cfg.base_url or "http://localhost:11434/v1", "ollama", provider_name="ollama", offline=offline)
-    if cfg.provider == "anthropic":
-        return AnthropicLLM(cfg.model)
-    raise ProviderError(f"unknown llm provider: {cfg.provider}")
+        provider = OpenAICompatLLM(cfg.model, base, "not-needed" if offline else key, provider_name=cfg.provider, offline=offline)
+    elif cfg.provider == "ollama":
+        provider = OpenAICompatLLM(cfg.model, cfg.base_url or "http://localhost:11434/v1", "ollama", provider_name="ollama", offline=offline)
+    elif cfg.provider == "anthropic":
+        provider = AnthropicLLM(cfg.model)
+    else:
+        raise ProviderError(f"unknown llm provider: {cfg.provider}")
+    return enforce_prompt_budget(provider, getattr(cfg, "context_window_tokens", None))
