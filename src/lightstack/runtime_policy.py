@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
+from importlib import metadata
 from importlib.util import find_spec
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -121,6 +123,26 @@ def _installed(name: str) -> bool:
         return False
 
 
+def _role_api_readiness() -> dict[str, str]:
+    """Check ordinary installed release metadata, not the actual encoder API."""
+    try:
+        value = metadata.version("sentence-transformers")
+    except (metadata.PackageNotFoundError, OSError, ValueError):
+        value = None
+    # Match ordinary final release numbers and optional local build tags.
+    # Prereleases, unusual schemes and malformed/missing metadata cannot
+    # establish API availability; do not import the package to investigate.
+    release = re.fullmatch(
+        r"(0|[1-9][0-9]{0,8})(?:\.[0-9]{1,9}){1,3}(?:\+[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*)?",
+        value,
+    ) if isinstance(value, str) and len(value) <= 128 else None
+    if release is None:
+        return {"status": "unverified", "detail": "Role-aware encoder release metadata unavailable or unverified; actual API availability and execution not checked."}
+    if int(release.group(1)) < 5:
+        return {"status": "missing", "detail": "Role-aware embeddings require the task-aware API introduced in Sentence Transformers v5; provision the locked local extra."}
+    return {"status": "artifacts-present", "detail": "Directory checks and declared task-aware release metadata passed; actual encoder API and model execution not verified."}
+
+
 def inspect_runtime(config) -> dict:
     """Read-only capability report; no provider import, model load, or socket probe."""
     cfg = config.resolve_providers()
@@ -135,6 +157,9 @@ def inspect_runtime(config) -> dict:
                 except ProviderError:
                     checks[name] = {"status": "missing", "detail": "Provision a trusted local safetensors directory and configure its path."}
                 else:
+                    if name == "embedding" and component.roles is not None:
+                        checks[name] = _role_api_readiness()
+                        continue
                     checks[name] = {"status": "artifacts-present", "detail": "Directory checks passed; weights/tokenizer/model execution not verified."}
             else:
                 checks[name] = {"status": "unverified", "detail": "Local model loading may require initial provisioning."}

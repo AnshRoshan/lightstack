@@ -526,9 +526,12 @@ class IngestionPipeline:
         if len(set(failure_sources)) != len(failure_sources) or set(failure_sources).intersection(unique_inputs):
             raise WriterRecoveryRequired()
         # Validate the durable journal *before* model, graph or native writes.
-        manifest = load_writer_manifest(
-            self.cfg.resolved_root(), retry_sources=[(doc.source, doc.id) for doc in unique_inputs.values()],
-        )
+        retries = [(doc.source, doc.id) for doc in unique_inputs.values()]
+        # Parse failure is still an explicit selected-file retry. Preserve
+        # its existing durable intent rather than making it impossible to
+        # reopen an otherwise recognized alias group.
+        retries.extend((source, new_doc_id(source)) for source in failure_sources)
+        manifest = load_writer_manifest(self.cfg.resolved_root(), retry_sources=retries)
         require_writer_capacity(manifest, [*unique_inputs, *failure_sources])
         self.lexical.validate_profile()
         stats = IngestStats(
@@ -684,16 +687,24 @@ class IngestionPipeline:
         for path, _ in parse_failures:
             source = str(path)
             doc_id = new_doc_id(source)
-            matching_paths = paths_by_id.get(doc_id, set()) | {source}
-            for alias in matching_paths:
-                row = manifest.setdefault(alias, {"path": alias, "doc_id": doc_id})
-                row["pending"] = True
-                if row.get("graph_indexed") or (
-                    row.get("hash")
-                    and "graph_indexed" not in row
+            # Keep only the exact selected path pending. Marking every old
+            # alias pending creates an ambiguous journal that even an exact
+            # later retry cannot admit. Preserve previous alias metadata for
+            # replacement and graph invalidation when parsing eventually works.
+            row = manifest.setdefault(source, {"path": source, "doc_id": doc_id})
+            row["pending"] = True
+            # Existing graph evidence remains withheld during a failed
+            # alias parse, even though its old lexical row must not become
+            # a second pending intent. A minimal new row must stay minimal
+            # to satisfy the journal grammar.
+            for alias in paths_by_id.get(doc_id, set()) | {source}:
+                existing = manifest[alias]
+                if existing.get("graph_indexed") or (
+                    existing.get("hash")
+                    and "graph_indexed" not in existing
                     and self._legacy_graph_may_exist()
                 ):
-                    row["graph_pending"] = True
+                    existing["graph_pending"] = True
 
         stats.graph_stale = bool(graph_stale)
         if not pending and not parse_failures:
@@ -887,7 +898,18 @@ class IngestionPipeline:
         with_graph: bool | None = None,
         force: bool = False,
     ) -> IngestStats:
-        files = collect_files(paths, recursive=recursive)
+        return self._ingest_files(
+            collect_files(paths, recursive=recursive), enrich=enrich, with_graph=with_graph, force=force,
+        )
+
+    def _ingest_files(
+        self,
+        files: list[Path],
+        *,
+        enrich: bool = False,
+        with_graph: bool | None = None,
+        force: bool = False,
+    ) -> IngestStats:
         load_writer_manifest(
             self.cfg.resolved_root(), retry_sources=[(str(path), new_doc_id(str(path))) for path in files],
         )

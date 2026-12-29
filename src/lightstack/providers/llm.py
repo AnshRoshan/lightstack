@@ -247,18 +247,23 @@ class AnthropicLLM(LLMProvider):
         )
 
     # -- API ----------------------------------------------------------------
-    def chat(self, messages, tools=None, temperature=0.2, max_tokens=2048) -> LLMResult:
+    def _prompt_payload(self, messages, tools=None) -> dict[str, Any]:
+        """Exact prompt-bearing fields, shared by the budget guard and transport."""
         system, msgs = self._convert(messages)
+        payload: dict[str, Any] = {"messages": msgs}
+        if system:
+            payload["system"] = system
+        if tools:
+            payload["tools"] = tools_to_anthropic(tools)
+        return payload
+
+    def chat(self, messages, tools=None, temperature=0.2, max_tokens=2048) -> LLMResult:
         kwargs: dict[str, Any] = {
             "model": self.model,
             "max_tokens": max_tokens,
             "temperature": temperature,
-            "messages": msgs,
+            **self._prompt_payload(messages, tools),
         }
-        if system:
-            kwargs["system"] = system
-        if tools:
-            kwargs["tools"] = tools_to_anthropic(tools)
         try:
             resp = self.client.messages.create(**kwargs)
         except Exception as e:

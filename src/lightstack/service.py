@@ -22,6 +22,7 @@ from .cache import (
 from .citation_inspection import CitationSnapshots, CitationStale
 from .config import AppConfig, load_config
 from .errors import ConfigError, LightStackError
+from .ingestion.parsers import collect_files
 from .metadata_filters import FilterUnavailable, MetadataFilter
 from .operational_receipts import capture_turn_receipt, observe_turn_event, receipt_profile
 from .pipeline import (
@@ -43,7 +44,7 @@ from .stores.lexical import LEGACY_PROFILE, LexicalStore
 from .stores.sql_catalog import SQLCatalog
 from .stores.vector import VectorStore
 from .types import Answer, RetrievedItem
-from .utils import get_logger
+from .utils import get_logger, new_doc_id
 from .writer_journal import load_writer_manifest
 
 log = get_logger("lightstack.service")
@@ -246,11 +247,14 @@ class LightStack:
 
     @property
     def pipeline(self) -> IngestionPipeline:
+        return self._pipeline_for_files(())
+
+    def _pipeline_for_files(self, retries: tuple[tuple[str, str], ...]) -> IngestionPipeline:
         with self._components_lock:
             if self._pipeline is None:
                 # Do not construct even a lazy provider or vector directory
                 # when the durable journal is not safe for a new writer.
-                load_writer_manifest(self.root)
+                load_writer_manifest(self.root, retry_sources=retries)
                 self._pipeline = IngestionPipeline(
                     self.cfg, self.embeddings, None, self.lexical, self.vector, None,
                     llm_factory=lambda: self.llm, graph_factory=lambda: self.graph,
@@ -286,8 +290,16 @@ class LightStack:
         force: bool = False,
     ) -> IngestStats:
         with self._operation(write=True):
-            load_writer_manifest(self.root)
-            return self.pipeline.ingest_paths(paths, recursive=recursive, enrich=enrich, with_graph=with_graph, force=force)
+            # Freeze exactly the canonical files selected by this operation.
+            # A restart with a relative/absolute alias journal may only be
+            # admitted by the exact selected pending file, not by a generic
+            # pipeline construction or a second, wider directory discovery.
+            files = collect_files(paths, recursive=recursive)
+            retries = tuple((str(path), new_doc_id(str(path))) for path in files)
+            load_writer_manifest(self.root, retry_sources=retries)
+            return self._pipeline_for_files(retries)._ingest_files(
+                files, enrich=enrich, with_graph=with_graph, force=force,
+            )
 
     def enqueue_ingestion_job(
         self, request_id: str, paths: list[str | Path], *, force: bool = False,

@@ -1,0 +1,17 @@
+{
+  "documents": {
+    "opal-policy.csv": "rule,detail\nopalrenewal,renewal window is fourteen days\nopalcancel,cancellation window is seven days\nopalaudit,audit logs retained locally\n",
+    "amber-policy.csv": "rule,detail\nambrenewal,renewal window is thirty days\nambcancel,cancellation window is ten days\nambaudit,audit review is quarterly\n",
+    "opal-costs.csv": "item,amount\nopalannual,240\nopalmonthly,20\n"
+  },
+  "cases": [
+    {"id": "renewal", "question": "opalrenewal", "required": [["opal-policy.csv", 2]]},
+    {"id": "cancel", "question": "opalcancel", "required": [["opal-policy.csv", 3]]},
+    {"id": "different-policy", "question": "ambrenewal", "required": [["amber-policy.csv", 2]]},
+    {"id": "compare", "question": "opalrenewal ambrenewal", "required": [["opal-policy.csv", 2], ["amber-policy.csv", 2]]},
+    {"id": "combine", "question": "opalannual opalcancel", "required": [["opal-costs.csv", 2], ["opal-policy.csv", 3]]},
+    {"id": "within-source", "question": "opalannual opalmonthly", "required": [["opal-costs.csv", 2], ["opal-costs.csv", 3]]},
+    {"id": "absent", "question": "quasarunlistedtoken", "required": []},
+    {"id": "near-match", "question": "opalrenewalsuffix", "required": []}
+  ]
+}

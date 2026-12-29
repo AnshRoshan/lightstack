@@ -7,7 +7,7 @@ from collections.abc import Iterator
 
 from ..prompt_budget import PromptBudget, PromptBudgetError
 from ..types import LLMResult
-from .llm import LLMProvider, StreamDelta
+from .llm import AnthropicLLM, LLMProvider, StreamDelta
 
 
 class BudgetedLLMProvider(LLMProvider):
@@ -54,10 +54,16 @@ class BudgetedLLMProvider(LLMProvider):
             detached_messages = snapshot["messages"]
             detached_tools = snapshot["tools"]
             budget.require(detached_messages, detached_tools or ())
+            # Anthropic expands generic tool messages/schema defaults into
+            # provider-specific blocks. Guard that projection too, using
+            # the exact detached inputs later consumed by chat/stream.
+            if isinstance(self._delegate, AnthropicLLM):
+                payload = self._delegate._prompt_payload(detached_messages, detached_tools)
+                budget.require_provider_payload(payload)
             return detached_messages, detached_tools
         except PromptBudgetError:
             raise
-        except (TypeError, ValueError, UnicodeError, RecursionError, OverflowError) as exc:
+        except (TypeError, ValueError, KeyError, UnicodeError, RecursionError, OverflowError) as exc:
             # An unaccountable serialized envelope is never sent.
             raise PromptBudgetError() from exc
 

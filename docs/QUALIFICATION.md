@@ -24,6 +24,8 @@ Run these from the checkout with installed development dependencies (`office` ex
 ```sh
 python -m pytest -q -ra tests/
 node tests/web_ui_console.cjs
+# Optional real loopback HTTP journey (no model, no browser):
+python tests/studio_live_http.py
 ruff check src tests scripts/bench_native_pdf.py scripts/bench_ann_native.py
 ```
 
@@ -74,7 +76,7 @@ These are deliberately separate from preflight/source tests because they require
 
 A browser-only upload and preview smoke can run with the installed Core and no
 model server. Copy the offline starter, select a new disposable absolute index
-root, enable uploads, and set a fresh access token privately. Serve on loopback.
+root, enable uploads, disable cache and recall (`agent.recall_enabled: false`, `agent.memory_turns: 0`) for this model-free fixture, and set a fresh access token privately. Serve on loopback.
 Stage a fictional CSV containing the header `name,value` and rows `first,10`
 and `second,20`. Verify that protected access is refused without the token, the
 preview reports exact row 2 with `first` and says it is not indexed, and the file

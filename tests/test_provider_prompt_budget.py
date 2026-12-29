@@ -219,3 +219,58 @@ def test_service_verified_answer_abstains_when_auxiliary_claim_request_cannot_fi
     done = events[-1]
     assert done["type"] == "done" and done["abstained"]
     assert len(delegate.calls) == 1  # synthesis only; claim extraction refused
+
+
+def _anthropic_transport_fixture():
+    """Actual provider conversion; no SDK import, credentials or HTTP."""
+    from types import SimpleNamespace
+
+    from lightstack.providers.llm import AnthropicLLM
+
+    class Transport:
+        def __init__(self):
+            self.calls = []
+
+        def create(self, **kwargs):
+            self.calls.append(kwargs)
+            return SimpleNamespace(content=[SimpleNamespace(type="text", text="ok")], stop_reason="end_turn")
+
+    transport = Transport()
+    model = AnthropicLLM.__new__(AnthropicLLM)
+    model.name = "anthropic"
+    model.model = "fixture"
+    model.client = SimpleNamespace(messages=transport)
+    return model, transport
+
+
+@pytest.mark.parametrize("method", ["chat", "stream"])
+def test_anthropic_conversion_expansion_checked_at_actual_transport_boundary(method):
+    delegate, transport = _anthropic_transport_fixture()
+    messages = [{"role": "user", "content": "Use the fixture tool."}]
+    # Valid alternating assistant calls and tool results; Anthropic's nested
+    # result envelopes and fallback tool schema add bytes after conversion.
+    for i in range(8):
+        messages.extend([
+            {"role": "assistant", "content": None, "tool_calls": [{
+                "id": f"toolu_{i}", "type": "function", "function": {"name": "fixture", "arguments": "{}"},
+            }]},
+            {"role": "tool", "tool_call_id": f"toolu_{i}", "content": "Some evidence."},
+        ])
+    tools = [{"type": "function", "function": {"name": "fixture"}}]
+    reserve = 8
+    # This request exactly fits the old generic guard. Independently inspect
+    # the actual converted payload sent with a larger budget before refusal.
+    generic = PromptBudget(10000, reserve).estimate(messages, tools)
+    roomy = BudgetedLLMProvider(delegate, 10000)
+    assert roomy.chat(messages, tools=tools, max_tokens=reserve).content == "ok"
+    wire = transport.calls.pop()
+    assert wire["messages"][-1]["content"] == [{
+        "type": "tool_result", "tool_use_id": "toolu_7", "content": "Some evidence.",
+    }]
+    assert wire["tools"][0]["input_schema"] == {"type": "object", "properties": {}}
+    with pytest.raises(PromptBudgetError):
+        small = BudgetedLLMProvider(delegate, generic + reserve)
+        output = getattr(small, method)(messages, tools=tools, max_tokens=reserve)
+        if method == "stream":
+            list(output)
+    assert not transport.calls
