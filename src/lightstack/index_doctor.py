@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from .index_chunk_evidence import ChunkEvidence
 from .index_physical_coverage import (
     PhysicalPageRecord,
     finite_json_float,
@@ -93,7 +94,7 @@ def _manifest(data: bytes) -> tuple[dict[str, int], list[dict[str, Any]]]:
     return counts, rows
 
 
-def _lexical(root: Path) -> tuple[int, list[tuple[str, str, str]] | None, list[PhysicalPageRecord] | None]:
+def _lexical(root: Path, *, evidence: ChunkEvidence | None = None) -> tuple[int, list[tuple[str, str, str]] | None, list[PhysicalPageRecord] | None]:
     directory = root / "lexical"
     _local_tree(directory)
     if not directory.exists():
@@ -123,12 +124,14 @@ def _lexical(root: Path) -> tuple[int, list[tuple[str, str, str]] | None, list[P
             raise ValueError("invalid or ambiguous lexical identity")
         identity = [value[0] for value in values]
         rows.append(tuple(identity))
+        if evidence is not None and evidence.available and identity[2] == "chunk":
+            evidence.observe_lexical((identity[0], identity[1]), doc)
         if identity[2] == "page":
             pages.append(lexical_page_observation(identity[1], doc.get_all("meta")))
     return count, rows, pages
 
 
-def _vector(root: Path) -> tuple[int, list[tuple[str, str]] | None, bool]:
+def _vector(root: Path, *, evidence: ChunkEvidence | None = None) -> tuple[int, list[tuple[str, str]] | None, bool]:
     directory = root / "vector"
     _local_tree(directory)
     if not (directory / "chunks.lance").exists():
@@ -151,28 +154,37 @@ def _vector(root: Path) -> tuple[int, list[tuple[str, str]] | None, bool]:
         return count, None, meta_ok
     if not count:
         return 0, [], meta_ok
-    values = table.search().select(["id", "doc_id"]).limit(count).to_list()
-    rows = []
-    for row in values:
-        identity = [row["id"], row["doc_id"]]
-        if not all(isinstance(value, str) and 0 < len(value) <= 1024 for value in identity):
-            raise ValueError("invalid vector identity")
-        rows.append(tuple(identity))
+    rows = None
+    if evidence is not None and evidence.available:
+        rows = evidence.observe_vector(table, count)
+    if rows is None:
+        # Keep identity-only findings available even if the optional evidence
+        # scan ran out of budget. No more evidence fields are read here.
+        rows = []
+        values = table.search().select(["id", "doc_id"]).limit(count).to_list()
+        for row in values:
+            identity = row["id"], row["doc_id"]
+            if not all(isinstance(value, str) and 0 < len(value) <= 1024 for value in identity):
+                raise ValueError("invalid vector identity")
+            rows.append(identity)
     if len(rows) != count:
         raise ValueError("inconsistent vector read")
     return count, rows, meta_ok
 
 
-def inspect_index(root: Path) -> dict[str, Any]:
+def inspect_index(root: Path, *, verify_chunk_evidence: bool = False) -> dict[str, Any]:
     """Return bounded counts/state, without opening source paths or creating stores.
 
     Healthy means the checked manifest and bounded local index identities agreed
-    during inspection; validated native PDF/PPT extraction coverage also has a
-    bounded physical page/slide membership check. Neither source freshness,
+    during inspection. The optional chunk check compares exact stored text,
+    title, source and locator metadata across lexical/vector chunks. Validated
+    native PDF/PPT extraction coverage also has a bounded physical page/slide
+    membership check. Neither source freshness,
     vector contents nor graph edges are verified. Stop other writers before
     inspecting; there is no global lock.
     """
     root = Path(root)
+    evidence = ChunkEvidence() if verify_chunk_evidence else None
     findings: list[dict[str, str]] = []
     counts: dict[str, int | None] = {
         "manifest_sources": None,
@@ -187,12 +199,19 @@ def inspect_index(root: Path) -> dict[str, Any]:
         findings.append({"code": code, "severity": severity})
 
     def result() -> dict[str, Any]:
+        comparison = None
+        if evidence is not None:
+            comparison = evidence.report(stable=not findings)
+            if comparison["status"] == "mismatch":
+                finding("chunk_evidence_projection_mismatch", "dirty")
+            elif comparison["status"] == "unknown" and not findings:
+                finding("chunk_evidence_projection_unverified", "unknown")
         status = (
             "dirty" if any(f["severity"] == "dirty" for f in findings)
             else "unknown" if findings
             else "healthy"
         )
-        return {
+        result = {
             "status": status,
             "counts": counts,
             "findings": findings,
@@ -204,6 +223,10 @@ def inspect_index(root: Path) -> dict[str, Any]:
                 "semantic extraction completeness", "vector values", "graph content", "model execution",
             ],
         }
+
+        if comparison is not None:
+            result["chunk_evidence"] = comparison
+        return result
 
     if root.is_symlink() or not root.is_dir():
         finding("root_missing_or_unsupported", "unknown")
@@ -248,11 +271,11 @@ def inspect_index(root: Path) -> dict[str, Any]:
 
     lexical = vector = lexical_pages = None
     try:
-        counts["lexical_records"], lexical, lexical_pages = _lexical(root)
+        counts["lexical_records"], lexical, lexical_pages = _lexical(root, evidence=evidence)
     except Exception:
         finding("lexical_index_unreadable", "unknown")
     try:
-        counts["vector_chunks"], vector, meta_ok = _vector(root)
+        counts["vector_chunks"], vector, meta_ok = _vector(root, evidence=evidence)
         if not meta_ok:
             finding("vector_dimension_metadata_inconsistent", "dirty")
     except Exception:

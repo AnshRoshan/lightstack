@@ -13,6 +13,7 @@ import numpy as np
 from ..errors import StoreError
 from ..metadata_filters import FilterUnavailable, MetadataFilter
 from ..provenance import normalize_locator
+from ..providers.embeddings import embed_for
 from ..providers.reranker import rerank_or_original
 from ..types import RetrievedItem
 from ..utils import get_logger
@@ -47,7 +48,7 @@ def _submit_sparse(
 def _dense_items(
     embeddings, vector_store, query: str, limit: int, metadata_filter: MetadataFilter | None = None,
 ) -> list[RetrievedItem]:
-    qvec = embeddings.embed([query])[0]
+    qvec = embed_for(embeddings, [query], "query")[0]
     options = {"metadata_filter": metadata_filter} if metadata_filter is not None else {}
     return [
         RetrievedItem(

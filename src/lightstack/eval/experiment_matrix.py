@@ -221,7 +221,7 @@ def run_experiment_matrix(
         service.lexical.validate_profile()
     except LightStackError:
         raise MatrixError("experiment lexical profile does not match committed corpus") from None
-    model_profile = (service.cfg.embedding.provider, service.cfg.embedding.model)
+    model_profile = (service.cfg.embedding.provider, service.cfg.embedding.model, service.cfg.embedding.roles)
     use_dense = any(variant not in {"lexical", "lexical_diverse"} for variant in variants)
     if use_dense:
         if service.cfg.embedding.provider != "sentence-transformers":
@@ -271,7 +271,7 @@ def run_experiment_matrix(
                 service.cfg.index.lexical_profile != lexical_profile
                 or service.lexical.profile != lexical_profile
                 or not service.cfg.runtime.offline
-                or (use_dense and (service.cfg.embedding.provider, service.cfg.embedding.model) != model_profile)
+                or (use_dense and (service.cfg.embedding.provider, service.cfg.embedding.model, service.cfg.embedding.roles) != model_profile)
             ):
                 raise MatrixError("retrieval profile changed during paired experiment")
     reports = {}

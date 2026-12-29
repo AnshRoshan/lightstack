@@ -25,7 +25,7 @@ from typing import Any
 import numpy as np
 
 from .provenance import normalize_locator
-from .providers.embeddings import EmbeddingProvider
+from .providers.embeddings import EmbeddingProvider, embed_for, role_space
 from .types import RetrievedItem
 from .utils import get_logger, now_iso
 
@@ -193,7 +193,9 @@ class SemanticCache:
                 pa.field("vector", pa.list_(pa.float32(), self.embeddings.dim)),
             ]
         )
-        self._table = db.create_table("answers", schema=schema, mode="create", exist_ok=True)
+        space = role_space(self.embeddings)
+        table_name = "answers" if space is None else f"answers_role_{space}"
+        self._table = db.create_table(table_name, schema=schema, mode="create", exist_ok=True)
         return self._table
 
     def _threshold_for(self, question: str) -> float:
@@ -203,7 +205,7 @@ class SemanticCache:
         try:
             if self.count() == 0:
                 return None
-            qvec = np.asarray(self.embeddings.embed([question])[0], dtype=np.float32)
+            qvec = np.asarray(embed_for(self.embeddings, [question], "query")[0], dtype=np.float32)
             rows = (
                 self._ensure_table()
                 .search(qvec)
@@ -238,7 +240,7 @@ class SemanticCache:
         *, confidence: float | None = None, manifest: dict[str, Any] | None = None,
     ) -> None:
         try:
-            qvec = np.asarray(self.embeddings.embed([question])[0], dtype=np.float32)
+            qvec = np.asarray(embed_for(self.embeddings, [question], "query")[0], dtype=np.float32)
             response: dict[str, Any] = {
                 "answer": answer, "citations": _canonical_citations(citations), "steps": steps,
             }

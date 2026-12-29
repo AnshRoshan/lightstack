@@ -20,7 +20,7 @@ from .ingestion.crawler import crawl as _crawl
 from .ingestion.enricher import Enricher
 from .ingestion.parsers import MAX_PDF_PAGES, collect_files, parse_file
 from .provenance import normalize_locator
-from .providers.embeddings import EmbeddingProvider
+from .providers.embeddings import EmbeddingProvider, embed_for, role_space
 from .providers.llm import LLMProvider
 from .source_reconciliation import SourceByteReceipt, receipt_from_metadata
 from .stores.graph.base import GraphStore
@@ -287,10 +287,18 @@ def embedding_profile(cfg: AppConfig, embeddings: EmbeddingProvider) -> str:
         "model": getattr(embeddings, "model_name", cfg.embedding.model),
         "endpoint": str(endpoint).rstrip("/") if endpoint else None,
     }
+    role_key = role_space(embeddings)
+    if role_key is not None or cfg.embedding.roles is not None:
+        if (
+            role_key is None or not cfg.runtime.offline or cfg.embedding.provider != "sentence-transformers"
+            or cfg.embedding.roles != embeddings.roles or cfg.embedding.model != embeddings.model_name
+        ):
+            raise LightStackError("Configured embedding roles do not match the active provider.")
+        return role_key  # versioned across backend, artifact, tasks, prompts and encoding policy
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _assert_embedding_profile(rows, expected: str) -> None:
+def _assert_embedding_profile(rows, expected: str, *, require_known: bool = False) -> None:
     for row in rows:
         if not isinstance(row, dict):
             raise LightStackError("Cannot verify the embedding profile: invalid index manifest.")
@@ -299,7 +307,7 @@ def _assert_embedding_profile(rows, expected: str) -> None:
         if not row.get("pending") and row.get("chunks") == 0:
             continue
         known = row.get("embedding_profile")
-        if known is not None and known != expected:
+        if (require_known or known is not None) and known != expected:
             raise LightStackError(
                 "The embedding profile differs from this corpus. "
                 "Use a new index root or explicitly reset and re-index all sources."
@@ -312,7 +320,7 @@ def assert_embedding_profile(root: Path, cfg: AppConfig, embeddings: EmbeddingPr
         rows = load_jsonl(Path(root) / "manifest.jsonl")
     except (OSError, ValueError) as e:
         raise LightStackError("Cannot verify the embedding profile: unreadable index manifest.") from e
-    _assert_embedding_profile(rows, embedding_profile(cfg, embeddings))
+    _assert_embedding_profile(rows, embedding_profile(cfg, embeddings), require_known=role_space(embeddings) is not None)
 
 
 def graph_snapshot_stale(root: Path) -> bool:
@@ -530,7 +538,7 @@ class IngestionPipeline:
         )
         with_graph = self.cfg.graph.enabled if with_graph is None else with_graph
         vector_profile = embedding_profile(self.cfg, self.embeddings)
-        _assert_embedding_profile(manifest.values(), vector_profile)
+        _assert_embedding_profile(manifest.values(), vector_profile, require_known=role_space(self.embeddings) is not None)
         graph_stale = (self.cfg.resolved_root() / "graph-invalidated").exists() or any(
             row.get("graph_stale") for row in manifest.values()
         )
@@ -761,7 +769,7 @@ class IngestionPipeline:
                                 expected_dim=self.vector.get_meta().get("dim"),
                             )
                         else:
-                            vectors = self.embeddings.embed(texts)
+                            vectors = embed_for(self.embeddings, texts, "document")
                     if vectors is not None:
                         vectors = self.vector.validate_batch(len(chunks), vectors)
                     extractions = None

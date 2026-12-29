@@ -199,3 +199,47 @@ def test_indexed_table_stat_cli_json_and_stale_no_constructor(app_config, tmp_pa
     stale = CliRunner().invoke(cli.app, [*args[:3], "ready:" + "f" * 32, *args[4:]])
     assert stale.exit_code == 2
     construct.assert_not_called()
+
+
+
+def test_indexed_table_stat_refuses_native_array_formula_outputs_but_keeps_disjoint_provenance(
+    app_config, tmp_path,
+):
+    from conftest import FakeEmbeddings
+    from openpyxl import Workbook
+    from openpyxl.worksheet.formula import ArrayFormula
+
+    from lightstack.service import LightStack
+    from lightstack.utils import load_jsonl
+
+    file = tmp_path / "projected.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Exact"
+    sheet.append(["Forecast", "Projected", "Observed", "Unit"])
+    sheet.append([None, 200, 2, "kg"])
+    sheet.append([None, 300, 3, "kg"])
+    sheet["A2"] = ArrayFormula("A2:B3", "=A1:B1")
+    book.save(file)
+    book.close()
+    app_config.index.capture_source_receipts = True
+    svc = LightStack(app_config)
+    svc._embeddings = FakeEmbeddings()
+    assert svc.ingest([file], with_graph=False).indexed == 1
+    row = load_jsonl(svc.root / "manifest.jsonl")[0]
+    revision = (svc.root / "cache-revision").read_text()
+    with pytest.raises(TableError, match="formula range"):
+        indexed_table_stat(
+            svc, row["doc_id"], expected_revision=revision, column="Projected",
+            operation="COUNT", sheet="Exact", cell_range="B1:B3",
+        )
+    observed = indexed_table_stat(
+        svc, row["doc_id"], expected_revision=revision, column="Observed",
+        operation="SUM", sheet="Exact", cell_range="C1:D3",
+    )
+    assert observed["value"] == "5" and observed["header_cell"] == "C1"
+    assert observed["participating_ranges"] == ["C2:C3"]
+    assert observed["declared_unit"] == {
+        "column": "Unit", "header_cell": "D1", "label": "kg", "participating_ranges": ["D2:D3"],
+    }
+    assert observed["source_receipt"] == row["source_receipt"]

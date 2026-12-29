@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable
 from time import perf_counter
 from typing import Any
 
+from ..providers.embeddings import embed_for
 from ..types import Document
 from ..utils import new_doc_id
 
@@ -208,7 +209,7 @@ def run_efficiency_benchmark(
     started = perf_counter()
     mark_corpus_revision(root, ready=False)
     lexical.add(lexical_rows)
-    vectors.add(vector_rows, embeddings.embed([row["text"] for row in vector_rows]))
+    vectors.add(vector_rows, embed_for(embeddings, [row["text"] for row in vector_rows], "document"))
     # This deliberately built native fixture still needs an exact publication
     # journal before service retrieval can trust it.
     from ..pipeline import embedding_profile

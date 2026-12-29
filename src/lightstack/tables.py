@@ -27,6 +27,8 @@ MAX_XLSX_MEMBERS = 256
 MAX_ROWS = 10_001
 MAX_COLUMNS = 128
 MAX_CELLS = 250_000
+_XLSX_MAX_ROW = 1_048_576
+_XLSX_MAX_COLUMN = 16_384
 _MAX_TOKEN = 128
 _PLAIN_DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?")
 _XML_DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]{1,3})?")
@@ -240,6 +242,55 @@ def _check_archive(data: bytes) -> None:
                 raise TableError("XLSX XML contains unsupported declarations")
 
 
+def _formula_scope(
+    formula: ElementTree.Element, row: int, col: int,
+    selection: tuple[int, int, int, int],
+    shared: dict[int, tuple[int, int, int, int]],
+) -> None:
+    """Reject formula-derived outputs anywhere in the selected rectangle."""
+    kind = formula.get("t", "normal")
+    reference = formula.get("ref")
+    shared_id = formula.get("si")
+    r1, c1, r2, c2 = selection
+    if r1 <= row <= r2 and c1 <= col <= c2:
+        raise TableError("selected XLSX cells contain an unsupported formula")
+    if kind == "normal" and reference is None and shared_id is None:
+        return
+    if kind == "shared":
+        if (
+            not shared_id or not re.fullmatch(r"0|[1-9][0-9]{0,9}", shared_id)
+            or int(shared_id) > 4_294_967_295
+        ):
+            raise TableError("worksheet formula has an invalid shared identity")
+        identity = int(shared_id)
+        if reference is None:
+            master = shared.get(identity)
+            if master is None or not (master[0] <= row <= master[2] and master[1] <= col <= master[3]):
+                raise TableError("worksheet formula has an unverified shared range")
+            return
+        if identity in shared:
+            raise TableError("worksheet formula has a duplicate shared range")
+    elif kind not in {"array", "dataTable"} or shared_id is not None:
+        raise TableError("worksheet formula has unsupported range metadata")
+
+    # Unlike a user-selected arithmetic rectangle, a declared footprint can
+    # span the full worksheet. Check its coordinates without enumerating it.
+    try:
+        parts = reference.split(":") if reference is not None else []
+        if len(parts) not in {1, 2}:
+            raise ValueError
+        fr1, fc1 = _coordinate(parts[0])
+        fr2, fc2 = _coordinate(parts[-1])
+    except (TableError, ValueError):
+        raise TableError("worksheet formula range is missing or invalid") from None
+    if not (fr1 <= row <= fr2 <= _XLSX_MAX_ROW and fc1 <= col <= fc2 <= _XLSX_MAX_COLUMN):
+        raise TableError("worksheet formula range does not bound its origin within the worksheet")
+    if max(fr1, r1) <= min(fr2, r2) and max(fc1, c1) <= min(fc2, c2):
+        raise TableError("selected XLSX cells intersect a declared formula range")
+    if kind == "shared":
+        shared[identity] = fr1, fc1, fr2, fc2
+
+
 def _raw_cells(data: bytes, member: str, rect: tuple[int, int, int, int]) -> dict[tuple[int, int], str | None]:
     """Read the original numeric XML spelling; openpyxl may otherwise round floats."""
     r1, c1, r2, c2 = rect
@@ -256,6 +307,7 @@ def _raw_cells(data: bytes, member: str, rect: tuple[int, int, int, int]) -> dic
             if max(int(col.get("min", "0")), c1) <= min(int(col.get("max", "0")), c2):
                 raise TableError("selected XLSX cells intersect a hidden column")
     raw = {}
+    shared_formula_ranges: dict[int, tuple[int, int, int, int]] = {}
     prior_row = 0
     for row in root.iter(_NS+"row"):
         row_number = row.get("r", "")
@@ -273,11 +325,13 @@ def _raw_cells(data: bytes, member: str, rect: tuple[int, int, int, int]) -> dic
             if row_id != row_number or col <= prior_col:
                 raise TableError("worksheet contains invalid cell identities")
             prior_col = col
-            if r1 <= row_id <= r2 and c1 <= col <= c2:
-                if cell.find(_NS+"f") is not None:
-                    raise TableError("selected XLSX cells contain an unsupported formula")
-                if cell.get("t", "n") == "n":
-                    raw[row_id, col] = cell.findtext(_NS+"v")
+            formulas = cell.findall(_NS+"f")
+            if len(formulas) > 1:
+                raise TableError("worksheet cell contains duplicate formula declarations")
+            if formulas:
+                _formula_scope(formulas[0], row_id, col, rect, shared_formula_ranges)
+            if r1 <= row_id <= r2 and c1 <= col <= c2 and cell.get("t", "n") == "n":
+                raw[row_id, col] = cell.findtext(_NS+"v")
     return raw
 
 

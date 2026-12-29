@@ -5,7 +5,7 @@ const html=fs.readFileSync(path.join(__dirname,'../src/lightstack/web/static/ind
 const js=html.split('<script>')[1].split('</script>')[0].replace(/boot\(\);\s*$/, '');
 const calls=[];const prompts=[];const downloads=[];const blobs=new Map();let fetchImpl;
 class Node {
- constructor(name=''){this.name=name;this.children=[];this.dataset={};this.style={};this.listeners={};this.className='';this.classList={add(){},remove(){}};this._text='';this._html='';this.setHTML=0;this.value='auto';this.disabled=false;this.scrollTop=0;this.scrollHeight=0;}
+ constructor(name=''){this.name=name;this.children=[];this.dataset={};this.style={};this.listeners={};this.attributes={};this.className='';this.classList={add(){},remove(){}};this._text='';this._html='';this.setHTML=0;this.value='auto';this.disabled=false;this.scrollTop=0;this.scrollHeight=0;}
  set textContent(v){this._text=String(v);this._html=this._text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
  get textContent(){return this._text}
  set innerHTML(v){this.setHTML++;this._html=String(v)}
@@ -14,8 +14,8 @@ class Node {
  append(...ns){this.children.push(...ns)}
  replaceChildren(...ns){this.children=ns}
  addEventListener(name,fn){this.listeners[name]=fn}
- setAttribute(){}
- focus(){this.focused=true}
+ setAttribute(k,v){this.attributes[k]=String(v)}
+ focus(){this.focused=true;document.activeElement=this}
  click(){downloads.push({name:this.download,blob:blobs.get(this.href)})}
  remove(){}
  insertAdjacentHTML(_,s){this._html+=s}
@@ -195,18 +195,53 @@ const response=(status,contentType='application/json',body='')=>({status,ok:stat
  await map['#stageUploads'].listeners.click();
  assert.equal(stageCalls,1);assert.equal(indexCalls,0);
  assert.equal(map['#indexUploads'].disabled,true);
- await map['#uploadQueue'].children[0].children[2].listeners.click();
+ const firstPreview=map['#uploadQueue'].children[0].children[2];
+ assert.equal(firstPreview.attributes['aria-label'],'Preview staged file local file.txt');
+ assert.equal(map['#uploadQueue'].children[0].children[1].attributes['aria-label'],'Discard staged file local file.txt');
+ firstPreview.focus();
+ await firstPreview.listeners.click();
+ assert.equal(document.activeElement,map['#uploadPreview']);
+ assert.match(html, /id="uploadPreview"[^>]*tabindex="-1"/);
  assert.equal(previewCalls,1);assert.equal(indexCalls,0);
  assert.ok(map['#uploadPreview'].textContent.includes('Preview only (not indexed)'));
  assert.ok(map['#uploadPreview'].textContent.includes('Page 2'));
  assert.ok(map['#uploadPreview'].textContent.includes('<img>'));
  assert.equal(map['#uploadPreview'].setHTML,0);
+ // A delayed response must never steal focus after the user moves elsewhere.
+ let completePreview;
+ const previousFetch=fetchImpl;
+ fetchImpl=(path,opts)=>path==='/api/uploads/preview'?new Promise(resolve=>{completePreview=resolve}):previousFetch(path,opts);
+ const refreshPreview=map['#uploadQueue'].children[0].children[2];
+ assert.equal(refreshPreview.attributes['aria-label'],'Refresh preview staged file local file.txt');
+ refreshPreview.focus();
+ const pendingPreview=refreshPreview.listeners.click();
+ assert.equal(document.activeElement,map['#uploadPreview']);
+ map['#q'].focus();
+ completePreview(response(500));
+ await pendingPreview;
+ assert.equal(document.activeElement,map['#q']);
+ assert.ok(map['#uploadPreview'].textContent.includes('unavailable'));
+ fetchImpl=previousFetch;
  const checked=map['#uploadQueue'].children[0].children[0].children[0];
  checked.checked=true;checked.listeners.change();
  assert.equal(map['#indexUploads'].disabled,false);
  await map['#indexUploads'].listeners.click();
  assert.equal(indexCalls,1);
  assert.equal(map['#uploadQueue'].children.length,0);
+ // Discarding a focused row moves focus to the persistent live status.
+ stagedRows=[{upload_id:stagedID,filename:'local file.txt',bytes:7}];
+ fetchImpl=async(path,opts)=>{
+   if(path==='/api/uploads')return response(200,'application/json',JSON.stringify({enabled:true,available:true,index_allowed:true,max_files:3,max_file_bytes:64,preview_max_file_bytes:64,extensions:['.txt'],uploads:stagedRows}));
+   if(path==='/api/uploads/discard'){assert.deepEqual(JSON.parse(opts.body),{upload_id:stagedID});stagedRows=[];return response(200)}
+   throw Error(path);
+ };
+ await context.api.refreshUploads();
+ const discard=map['#uploadQueue'].children[0].children[1];
+ discard.focus(); await discard.listeners.click();
+ assert.equal(document.activeElement,map['#uploadLog']);
+ assert.match(html, /id="uploadLog"[^>]*tabindex="-1"/);
+ assert.ok(map['#uploadLog'].textContent.includes('discarded'));
+ assert.equal(indexCalls,1);
 
  assert.equal(context.api.readMetadataFilter(),null);
  map['#filterDocs'].value='docB, docA';

@@ -12,7 +12,7 @@ from types import MappingProxyType
 import numpy as np
 
 from ..errors import ProviderError
-from ..providers.embeddings import EmbeddingProvider
+from ..providers.embeddings import EmbeddingProvider, embed_for
 from ..utils import get_logger
 
 log = get_logger("lightstack.probe_batch")
@@ -95,7 +95,7 @@ def prepare_probe_embeddings(
             return provider
         dimension = expected_dim or declared or None
         attempted = True
-        raw = np.asarray(provider.embed(distinct))
+        raw = np.asarray(embed_for(provider, distinct, "query"))
         # Do not accept complex, textual, boolean or object values as a
         # float32 matrix. This is stricter only for the optional shortcut.
         if raw.dtype.kind not in "iuf":

@@ -8,7 +8,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 
 from .errors import ConfigError
 from .utils import get_logger
@@ -21,7 +21,18 @@ DEFAULT_CLOUD_EMBED = "text-embedding-3-small"
 DEFAULT_RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 
 
+class EmbeddingRoles(BaseModel):
+    """Explicit local profile; the operator pins the complete trusted artifact bundle."""
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    # A declaration, not a verification of the bytes currently on disk.
+    artifact_revision: str = Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64)
+    query_prompt: str = Field(max_length=512)
+    document_prompt: str = Field(max_length=512)
+
+
 class EmbeddingConfig(BaseModel):
+    roles: EmbeddingRoles | None = None
+
     provider: str = "auto"
     model: str = "auto"
     base_url: str | None = None
@@ -30,6 +41,14 @@ class EmbeddingConfig(BaseModel):
     reuse_enabled: bool = False
     reuse_max_entries: int = Field(default=10_000, ge=1, le=100_000)
     reuse_max_bytes: int = Field(default=64 * 1024 * 1024, ge=4, le=1024 * 1024 * 1024)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        values = handler(self)
+        if self.roles is None:
+            # Preserve pre-role cache, staged-job and configuration identity.
+            values.pop("roles", None)
+        return values
 
 
 class LLMConfig(BaseModel):
@@ -294,6 +313,9 @@ class AppConfig(BaseModel):
             llm.base_url = llm.base_url or DEFAULT_OLLAMA_BASE
             if llm.model == "auto":
                 llm.model = "llama3.1"
+
+        if emb.roles is not None and (not self.runtime.offline or emb.provider != "sentence-transformers"):
+            raise ConfigError("embedding roles require offline local sentence-transformers")
 
         out = self.model_copy()
         out.embedding, out.llm, out.rerank = emb, llm, rr

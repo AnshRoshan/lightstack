@@ -46,6 +46,15 @@ python -m pytest -q -ra tests/test_precise_ingestion_locations.py tests/test_pdf
 
 Keep tests for supported behavior. Retire tests only with genuinely removed behavior; add a permanent test for recurring defects. Do not weaken checks to get a green run.
 
+Additional focused checks for optional evidence features:
+
+```sh
+python -m pytest -q -ra tests/test_embedding_roles.py tests/test_pdf_native_layout_inspection.py tests/test_index_chunk_evidence.py tests/test_table_arithmetic.py tests/test_indexed_table_stat.py
+```
+
+The [embedding role profile](EMBEDDING-ROLES.md) requires an installed trusted immutable Sentence Transformers bundle and at least 50 held-out queries across separate disposable generic and role-aware indexes. A declared artifact revision is not a verification of model bytes. No automatic enablement is justified by encoder-spy tests. `inspect-pdf-layout FILE PAGE --native-text-boxes` observes PDFium native text-layer geometry, not visual appearance, reading order or table recognition. Check exact authored regions and unsupported cases in representative local documents. For an independently stopped disposable index, `lightstack index-doctor --root PATH --verify-chunk-evidence` is an optional bounded text/locator parity check, not vector, source or graph authenticity verification. For arithmetic, compare explicit literal cells with deliberately ambiguous formula-derived selections; the latter must be refused.
+
+
 ## 3. Synthetic resource and quality baselines
 
 ```sh
