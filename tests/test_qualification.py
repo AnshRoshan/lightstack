@@ -149,3 +149,76 @@ def test_offline_starter_is_explicit_local_no_cloud_fallback(monkeypatch):
     assert cfg.server.host == "127.0.0.1" and cfg.server.auth_token is None
     assert not cfg.server.uploads_enabled and not cfg.server.collection_picker_enabled
     assert not cfg.server.ingestion_job_status_enabled
+
+
+def test_role_api_missing_blocks_preflight_but_symmetric_does_not(tmp_path, monkeypatch):
+    from importlib import metadata
+
+    from lightstack import runtime_policy
+    from lightstack.config import EmbeddingRoles
+
+    monkeypatch.setattr(qualification, "_available", lambda _: True)
+    monkeypatch.setattr(runtime_policy, "find_spec", lambda _: object())
+    monkeypatch.setattr(metadata, "version", lambda _: "4.0.0")
+    cfg = config(tmp_path)
+    cfg.embedding.provider = "sentence-transformers"
+    cfg.embedding.model = str(tmp_path)
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "tokenizer.json").write_text("{}")
+    (tmp_path / "model.safetensors").write_bytes(b"fictional")
+    cfg.embedding.roles = EmbeddingRoles(artifact_revision="a"*64, query_prompt="", document_prompt="")
+    report = qualification.inspect_qualification(cfg)
+    assert report["status"] == "blocked"
+    assert report["blockers"] == ["runtime_embedding"]
+    assert "v5" in report["checks"]["runtime_embedding"]["detail"]
+    assert not report["runtime_qualified"]
+    cfg.embedding.roles = None
+
+    def unexpected(_name):
+        raise AssertionError("symmetric legacy must not require role API metadata")
+
+    monkeypatch.setattr(metadata, "version", unexpected)
+    report = qualification.inspect_qualification(cfg)
+    assert report["status"] == "preflight-only"
+    assert report["checks"]["runtime_embedding"]["status"] == "artifacts-present"
+    assert not report["runtime_qualified"]
+    assert not cfg.resolved_root().exists()
+
+
+def test_qualification_cli_role_metadata_exit_and_missing_module_precedence(tmp_path, monkeypatch, capsys):
+    from importlib import metadata
+
+    from lightstack import runtime_policy
+
+    monkeypatch.setattr(qualification, "_available", lambda _: True)
+    monkeypatch.setattr(runtime_policy, "find_spec", lambda _: object())
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "tokenizer.json").write_text("{}")
+    (tmp_path / "model.safetensors").write_bytes(b"fictional")
+    path = tmp_path / "local.yml"
+    path.write_text(
+        f"mode: local\nruntime: {{offline: true}}\n"
+        f"embedding:\n  provider: sentence-transformers\n  model: '{tmp_path}'\n"
+        f"  roles: {{artifact_revision: '{'b'*64}', query_prompt: '', document_prompt: ''}}\n"
+        "rerank: {provider: none}\n"
+    )
+    for installed, exit_code, status in [
+        ("4.0.0", 1, "missing"), ("5.0.0", 0, "artifacts-present"), ("unknown", 0, "unverified"),
+    ]:
+        monkeypatch.setattr(metadata, "version", lambda _, value=installed: value)
+        assert qualification.main(["--config", str(path)]) == exit_code
+        output = capsys.readouterr().out
+        report = json.loads(output)
+        assert report["checks"]["runtime_embedding"]["status"] == status
+        assert not report["runtime_qualified"]
+        assert str(tmp_path) not in output
+
+    def forbidden(_name):
+        raise AssertionError("missing module check must be authoritative")
+
+    monkeypatch.setattr(metadata, "version", forbidden)
+    monkeypatch.setattr(runtime_policy, "find_spec", lambda _: None)
+    assert qualification.main(["--config", str(path)]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["checks"]["runtime_embedding"]["status"] == "missing"
+    assert "locked local extra" in report["checks"]["runtime_embedding"]["detail"]

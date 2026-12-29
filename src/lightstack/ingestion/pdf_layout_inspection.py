@@ -1,4 +1,4 @@
-"""Explicit local, non-indexing OCR layout inspection of a physical PDF page."""
+"""Explicit local, non-indexing layout inspection of a physical PDF page."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from ..source_reconciliation import (
 from . import pdf_ocr
 from .parsers import MAX_EXTRACTED_CHARS, MAX_PDF_PAGES
 from .pdf_layout import MAX_TSV_BYTES, parse_tesseract_tsv
+from .pdf_native_layout import MAX_NATIVE_CHARACTERS, NativeLayoutTimeout, observe_native_text_boxes
 from .pdf_ocr import OcrOptions
 from .source_snapshot import MAX_SOURCE_SNAPSHOT_BYTES
 
@@ -58,15 +59,19 @@ def _read_pdf(file: str | Path) -> bytes:
 
 def inspect_pdf_layout(
     file: str | Path, physical_page: int, *, options: OcrOptions | None = None,
+    native_text_boxes: bool = False,
 ) -> dict:
     """Inspect one physical PDF page from captured exact local bytes.
 
-    A native-text page is reported as such, not sent to OCR or claimed as
-    visual layout. One textless page may use one bounded TSV recognition.
+    A native-text page is never sent to OCR. Opt in to PDFium text-layer
+    canvas boxes (not visible pixels). One textless page may use one bounded
+    TSV recognition in the distinct raster coordinate system.
     No model, network, image files, index, or source modification.
     """
     if type(physical_page) is not int or not 1 <= physical_page <= MAX_PDF_PAGES:
         raise LayoutInspectionError("select a bounded one-based physical PDF page number")
+    if type(native_text_boxes) is not bool:
+        raise LayoutInspectionError("native_text_boxes must be an explicit boolean")
     if options is None:
         options = OcrOptions()
     if not isinstance(options, OcrOptions):
@@ -79,7 +84,10 @@ def inspect_pdf_layout(
         return deadline - time.monotonic()
 
     result = {
-        "scope": "explicit-local-pdf-page-ocr-layout-v1",
+        "scope": (
+            "explicit-local-pdf-page-layout-v2" if native_text_boxes
+            else "explicit-local-pdf-page-ocr-layout-v1"
+        ),
         "source_receipt": receipt.metadata(),
         "physical_page": physical_page,
         "language": options.language,
@@ -106,12 +114,26 @@ def inspect_pdf_layout(
                     if not 0 <= native_count <= MAX_EXTRACTED_CHARS:
                         return outcome("omitted", "native-text-limit")
                     native = textpage.get_text_bounded(errors="strict")
+                    if len(native) > MAX_EXTRACTED_CHARS:
+                        return outcome("omitted", "native-text-limit")
+                    if native.strip():
+                        if not native_text_boxes:
+                            return outcome("native-text-present", "native-layout-not-inspected")
+                        if native_count > MAX_NATIVE_CHARACTERS:
+                            return outcome("omitted", "native-layout-character-limit")
+                        try:
+                            layout = observe_native_text_boxes(
+                                page, textpage, physical_page=physical_page,
+                                native_count=native_count, remaining=remaining,
+                            )
+                        except NativeLayoutTimeout:
+                            return outcome("omitted", "time-limit")
+                        except ValueError:
+                            return outcome("failed", "native-layout-geometry")
+                        status = "native-observed" if layout["characters"] else "native-no-boxes"
+                        return outcome(status, layout=layout)
                 finally:
                     textpage.close()
-                if len(native) > MAX_EXTRACTED_CHARS:
-                    return outcome("omitted", "native-text-limit")
-                if native.strip():
-                    return outcome("native-text-present", "native-layout-not-inspected")
                 scale = options.dpi / 72
                 try:
                     width = math.ceil(page.get_width() * scale)

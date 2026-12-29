@@ -130,7 +130,7 @@ def _stack(root):
 def test_active_stream_fences_index_mutation_and_releases_on_close(tmp_path, monkeypatch):
     svc = _stack(tmp_path)
     monkeypatch.setattr(svc, "_stream_core", lambda *_: iter([{"type": "start"}]))
-    svc._pipeline = SimpleNamespace(ingest_paths=lambda *args, **kwargs: "wrote")
+    svc._pipeline = SimpleNamespace(_ingest_files=lambda *args, **kwargs: "wrote")
     stream = svc.stream_query("fixture")
     next(stream)
     with pytest.raises(ServiceBusy):

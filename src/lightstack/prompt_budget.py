@@ -45,6 +45,15 @@ class PromptBudget:
         estimate = max(token_count(envelope), len(envelope.encode("utf-8", errors="replace")))
         return estimate + 64 + 12 * len(messages) + 16 * len(tools)
 
+    def require_provider_payload(self, payload: dict) -> None:
+        """Check converted prompt-bearing API fields in addition to generic input."""
+        envelope = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        count = len(payload["messages"]) + int(bool(payload.get("system")))
+        tools = len(payload.get("tools", ()))
+        estimate = max(token_count(envelope), len(envelope.encode("utf-8"))) + 64 + 12 * count + 16 * tools
+        if estimate + self.completion_reserve > self.context_window_tokens:
+            raise PromptBudgetError()
+
     def fits(self, messages: Sequence[dict], tools: Sequence[dict] = ()) -> bool:
         return self.estimate(messages, tools) + self.completion_reserve <= self.context_window_tokens
 

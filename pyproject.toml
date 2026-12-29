@@ -87,10 +87,12 @@ include = [
     "examples/",
     "README.md",
     "LICENSE",
+    "uv.lock",
     "config.example.yaml",
     "config.offline.example.yaml",
     "scripts/bench_native_pdf.py",
     "scripts/bench_ann_native.py",
+    "scripts/bench_native_churn.py",
     "scripts/check_sdist_contents.py",
 ]
 

@@ -20,7 +20,7 @@ from .ingestion.crawler import crawl as _crawl
 from .ingestion.enricher import Enricher
 from .ingestion.parsers import MAX_PDF_PAGES, collect_files, parse_file
 from .provenance import normalize_locator
-from .providers.embeddings import EmbeddingProvider
+from .providers.embeddings import EmbeddingProvider, embed_for, role_space
 from .providers.llm import LLMProvider
 from .source_reconciliation import SourceByteReceipt, receipt_from_metadata
 from .stores.graph.base import GraphStore
@@ -287,10 +287,18 @@ def embedding_profile(cfg: AppConfig, embeddings: EmbeddingProvider) -> str:
         "model": getattr(embeddings, "model_name", cfg.embedding.model),
         "endpoint": str(endpoint).rstrip("/") if endpoint else None,
     }
+    role_key = role_space(embeddings)
+    if role_key is not None or cfg.embedding.roles is not None:
+        if (
+            role_key is None or not cfg.runtime.offline or cfg.embedding.provider != "sentence-transformers"
+            or cfg.embedding.roles != embeddings.roles or cfg.embedding.model != embeddings.model_name
+        ):
+            raise LightStackError("Configured embedding roles do not match the active provider.")
+        return role_key  # versioned across backend, artifact, tasks, prompts and encoding policy
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _assert_embedding_profile(rows, expected: str) -> None:
+def _assert_embedding_profile(rows, expected: str, *, require_known: bool = False) -> None:
     for row in rows:
         if not isinstance(row, dict):
             raise LightStackError("Cannot verify the embedding profile: invalid index manifest.")
@@ -299,7 +307,7 @@ def _assert_embedding_profile(rows, expected: str) -> None:
         if not row.get("pending") and row.get("chunks") == 0:
             continue
         known = row.get("embedding_profile")
-        if known is not None and known != expected:
+        if (require_known or known is not None) and known != expected:
             raise LightStackError(
                 "The embedding profile differs from this corpus. "
                 "Use a new index root or explicitly reset and re-index all sources."
@@ -312,7 +320,7 @@ def assert_embedding_profile(root: Path, cfg: AppConfig, embeddings: EmbeddingPr
         rows = load_jsonl(Path(root) / "manifest.jsonl")
     except (OSError, ValueError) as e:
         raise LightStackError("Cannot verify the embedding profile: unreadable index manifest.") from e
-    _assert_embedding_profile(rows, embedding_profile(cfg, embeddings))
+    _assert_embedding_profile(rows, embedding_profile(cfg, embeddings), require_known=role_space(embeddings) is not None)
 
 
 def graph_snapshot_stale(root: Path) -> bool:
@@ -389,15 +397,20 @@ class IngestionPipeline:
         self.lexical = lexical
         self.vector = vector
         self.graph = graph
-        self._llm_factory = llm_factory
+        self._llm_factory = llm_factory if llm is None else None
+        self._llm_window = cfg.llm.context_window_tokens
         self._graph_factory = graph_factory
         self.manifest_path = cfg.resolved_root() / "manifest.jsonl"
 
     def _require_llm(self) -> LLMProvider:
-        if self.llm is None:
-            if self._llm_factory is None:
-                raise ProviderError("An LLM is required for graph extraction or enrichment.")
+        window = self.cfg.llm.context_window_tokens
+        # The service factory owns the budget wrapper as well as the provider.
+        # Re-resolve on a budget change, not for every chunk or plain ingest.
+        if self._llm_factory is not None and (self.llm is None or window != self._llm_window):
             self.llm = self._llm_factory()
+            self._llm_window = window
+        if self.llm is None:
+            raise ProviderError("An LLM is required for graph extraction or enrichment.")
         return self.llm
 
     def _get_graph(self) -> GraphStore | None:
@@ -518,9 +531,12 @@ class IngestionPipeline:
         if len(set(failure_sources)) != len(failure_sources) or set(failure_sources).intersection(unique_inputs):
             raise WriterRecoveryRequired()
         # Validate the durable journal *before* model, graph or native writes.
-        manifest = load_writer_manifest(
-            self.cfg.resolved_root(), retry_sources=[(doc.source, doc.id) for doc in unique_inputs.values()],
-        )
+        retries = [(doc.source, doc.id) for doc in unique_inputs.values()]
+        # Parse failure is still an explicit selected-file retry. Preserve
+        # its existing durable intent rather than making it impossible to
+        # reopen an otherwise recognized alias group.
+        retries.extend((source, new_doc_id(source)) for source in failure_sources)
+        manifest = load_writer_manifest(self.cfg.resolved_root(), retry_sources=retries)
         require_writer_capacity(manifest, [*unique_inputs, *failure_sources])
         self.lexical.validate_profile()
         stats = IngestStats(
@@ -530,7 +546,7 @@ class IngestionPipeline:
         )
         with_graph = self.cfg.graph.enabled if with_graph is None else with_graph
         vector_profile = embedding_profile(self.cfg, self.embeddings)
-        _assert_embedding_profile(manifest.values(), vector_profile)
+        _assert_embedding_profile(manifest.values(), vector_profile, require_known=role_space(self.embeddings) is not None)
         graph_stale = (self.cfg.resolved_root() / "graph-invalidated").exists() or any(
             row.get("graph_stale") for row in manifest.values()
         )
@@ -676,16 +692,24 @@ class IngestionPipeline:
         for path, _ in parse_failures:
             source = str(path)
             doc_id = new_doc_id(source)
-            matching_paths = paths_by_id.get(doc_id, set()) | {source}
-            for alias in matching_paths:
-                row = manifest.setdefault(alias, {"path": alias, "doc_id": doc_id})
-                row["pending"] = True
-                if row.get("graph_indexed") or (
-                    row.get("hash")
-                    and "graph_indexed" not in row
+            # Keep only the exact selected path pending. Marking every old
+            # alias pending creates an ambiguous journal that even an exact
+            # later retry cannot admit. Preserve previous alias metadata for
+            # replacement and graph invalidation when parsing eventually works.
+            row = manifest.setdefault(source, {"path": source, "doc_id": doc_id})
+            row["pending"] = True
+            # Existing graph evidence remains withheld during a failed
+            # alias parse, even though its old lexical row must not become
+            # a second pending intent. A minimal new row must stay minimal
+            # to satisfy the journal grammar.
+            for alias in paths_by_id.get(doc_id, set()) | {source}:
+                existing = manifest[alias]
+                if existing.get("graph_indexed") or (
+                    existing.get("hash")
+                    and "graph_indexed" not in existing
                     and self._legacy_graph_may_exist()
                 ):
-                    row["graph_pending"] = True
+                    existing["graph_pending"] = True
 
         stats.graph_stale = bool(graph_stale)
         if not pending and not parse_failures:
@@ -761,7 +785,7 @@ class IngestionPipeline:
                                 expected_dim=self.vector.get_meta().get("dim"),
                             )
                         else:
-                            vectors = self.embeddings.embed(texts)
+                            vectors = embed_for(self.embeddings, texts, "document")
                     if vectors is not None:
                         vectors = self.vector.validate_batch(len(chunks), vectors)
                     extractions = None
@@ -879,7 +903,18 @@ class IngestionPipeline:
         with_graph: bool | None = None,
         force: bool = False,
     ) -> IngestStats:
-        files = collect_files(paths, recursive=recursive)
+        return self._ingest_files(
+            collect_files(paths, recursive=recursive), enrich=enrich, with_graph=with_graph, force=force,
+        )
+
+    def _ingest_files(
+        self,
+        files: list[Path],
+        *,
+        enrich: bool = False,
+        with_graph: bool | None = None,
+        force: bool = False,
+    ) -> IngestStats:
         load_writer_manifest(
             self.cfg.resolved_root(), retry_sources=[(str(path), new_doc_id(str(path))) for path in files],
         )

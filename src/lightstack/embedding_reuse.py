@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from .errors import ProviderError
-from .providers.embeddings import EmbeddingProvider
+from .providers.embeddings import EmbeddingProvider, embed_for, role_space
 
 MAX_BATCH_KEYS = 4096
 MAX_TEXT_BYTES = 1024 * 1024
@@ -59,7 +59,7 @@ def _checksum(key: str, dimension: int, blob: bytes) -> str:
 
 def _checked_matrix(provider: EmbeddingProvider, texts: list[str], expected_dim: int | None) -> np.ndarray:
     try:
-        matrix = np.asarray(provider.embed(texts), dtype=np.float32)
+        matrix = np.asarray(embed_for(provider, texts, "document"), dtype=np.float32)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ProviderError("embedding response is not a numeric matrix") from exc
     if (
@@ -211,6 +211,9 @@ class EmbeddingReuseCache:
         """Preserve original ordering, but embed each distinct cache miss once."""
         if not isinstance(profile, str) or not _PROFILE.fullmatch(profile):
             raise ValueError("embedding reuse requires the exact index embedding-profile SHA-256")
+        actual_space = role_space(provider)
+        if actual_space is not None and actual_space != profile:
+            raise ProviderError("embedding reuse profile does not match the role-aware provider")
         provider_dim = getattr(provider, "dim", 0)
         if type(provider_dim) is not int or provider_dim < 0:
             raise ProviderError("invalid embedding provider dimension")

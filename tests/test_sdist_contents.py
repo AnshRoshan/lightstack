@@ -15,7 +15,10 @@ REQUIRED_PATHS = (
     "config.offline.example.yaml",
     "docs/QUALIFICATION.md",
     "scripts/bench_ann_native.py",
+    "scripts/bench_native_churn.py",
+    "docs/NATIVE-CHURN.md",
     "scripts/bench_native_pdf.py",
+    "uv.lock",
 )
 
 
@@ -24,6 +27,7 @@ REQUIRED_PATHS = (
     [
         ("complete", None),
         ("missing", "missing: config.offline.example.yaml"),
+        ("missing-lock", "missing: uv.lock"),
         ("duplicate", "not a unique non-empty regular file: config.offline.example.yaml"),
         ("symlink", "not a unique non-empty regular file: config.offline.example.yaml"),
         ("empty", "not a unique non-empty regular file: config.offline.example.yaml"),
@@ -44,7 +48,7 @@ def test_archive_contract(tmp_path, case, diagnostic):
             archive.addfile(member, io.BytesIO(body))
 
         for path in REQUIRED_PATHS:
-            if path == target and case == "missing":
+            if (path == target and case == "missing") or (path == "uv.lock" and case == "missing-lock"):
                 continue
             name = f"{ROOT}/{path}"
             if path == target and case == "symlink":

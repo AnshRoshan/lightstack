@@ -106,14 +106,14 @@
   #uploadDrop input { max-width:100%; color:var(--text); margin-top:8px; }
   #uploadSelected, #uploadQueue { margin:8px 0; overflow-wrap:anywhere; }
   .upload-row { display:flex; gap:8px; align-items:center; margin:6px 0; }
-  .upload-row label { flex:1; }
+  .upload-row label { flex:1; min-width:0; overflow-wrap:anywhere; }
   .upload-row button { background:var(--panel); color:var(--text); border:1px solid var(--border2);
                         border-radius:5px; padding:4px 8px; cursor:pointer; }
   .empty { color:var(--dim); text-align:center; margin-top:16vh; font-size:15px; line-height:2; }
   .empty .big { font-size:42px; }
   .kv { font-size:12.5px; color:var(--dim); line-height:1.9; }
   .kv b { color:var(--text); font-weight:600; }
-  :focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+  :focus-visible, #uploadPreview:focus, #uploadLog:focus { outline:2px solid var(--accent); outline-offset:3px; }
   @media(max-width:720px) {
     body { min-height:100dvh; height:auto; overflow:auto; }
     header { flex-wrap:wrap; gap:8px; padding:10px 14px; }
@@ -234,9 +234,9 @@
       <button type="button" class="primary" id="stageUploads" disabled style="width:100%;padding:9px 0;">Stage selected files</button>
       <h3 class="sec" style="margin-top:12px;">Staged files</h3>
       <div id="uploadQueue" class="kv"></div>
-      <div id="uploadPreview" class="log" role="status" aria-live="polite">Preview a staged file to inspect bounded extraction and chunk samples before indexing.</div>
+      <div id="uploadPreview" class="log" role="status" aria-live="polite" tabindex="-1">Preview a staged file to inspect bounded extraction and chunk samples before indexing.</div>
       <button type="button" class="primary" id="indexUploads" disabled style="width:100%;padding:9px 0;">Index checked staged files (offline)</button>
-      <div id="uploadLog" class="log" role="status" aria-live="polite">Select files to begin.</div>
+      <div id="uploadLog" class="log" role="status" aria-live="polite" tabindex="-1">Select files to begin.</div>
 
       <h3 class="sec" style="margin-top:18px;">Recorded local ingestion jobs</h3>
       <p class="kv">Optional, read-only. Recorded intent and outcomes only; not current index readiness or executor liveness.</p>
@@ -338,7 +338,9 @@ async function boot() {
       const row = document.createElement('div');
       const label = document.createElement('b'); label.textContent = key;
       row.appendChild(label);
-      row.appendChild(document.createTextNode(': ' + (typeof value === 'object' ? JSON.stringify(value) : String(value))));
+      const observed = value === null ? 'not observed' : typeof value === 'object'
+        ? JSON.stringify(value, (_key, item) => item === null ? 'not observed' : item) : String(value);
+      row.appendChild(document.createTextNode(': ' + observed));
       info.appendChild(row);
     }
     await refreshUploads();
@@ -1284,12 +1286,14 @@ function renderUploadQueue() {
     label.append(input, document.createTextNode(' ' + String(row.filename) + ' (' + row.bytes + ' bytes)'));
     const discard = document.createElement('button'); discard.type = 'button'; discard.textContent = 'Discard';
     discard.disabled = uploadBusy;
-    discard.addEventListener('click', () => discardStaged(row.upload_id));
+    discard.setAttribute('aria-label', 'Discard staged file ' + String(row.filename));
+    discard.addEventListener('click', () => discardStaged(row.upload_id, discard));
     const preview = document.createElement('button'); preview.type = 'button';
     preview.textContent = uploadPreviewBindings.has(row.upload_id) ? 'Refresh preview' : 'Preview';
+    preview.setAttribute('aria-label', preview.textContent + ' staged file ' + String(row.filename));
     preview.disabled = uploadBusy || !uploadStatus.index_allowed || row.bytes > uploadStatus.preview_max_file_bytes;
     if (row.bytes > uploadStatus.preview_max_file_bytes) preview.title = 'File exceeds local preview limit; explicit indexing is still available.';
-    preview.addEventListener('click', () => previewStaged(row.upload_id));
+    preview.addEventListener('click', () => previewStaged(row.upload_id, preview));
     div.append(label, discard, preview); queue.appendChild(div);
   }
   updateUploadButtons();
@@ -1338,10 +1342,15 @@ async function stageSelected() {
     await refreshUploads();
   }
 }
-async function discardStaged(id) {
+async function discardStaged(id, origin) {
   if (uploadBusy || !validUploadID(id)) return;
+  const restoreFocus = document.activeElement === origin;
   uploadBusy = true;
   renderUploadQueue();
+  if (restoreFocus) {
+    setUploadMessage('Discarding staged file.');
+    $('#uploadLog').focus();
+  }
   try {
     const response = await authorizedFetch('/api/uploads/discard', {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({upload_id:id}),
@@ -1354,13 +1363,15 @@ async function discardStaged(id) {
     await refreshUploads();
   }
 }
-async function previewStaged(id) {
+async function previewStaged(id, origin) {
   if (uploadBusy || !uploadStatus?.index_allowed || !validUploadID(id)) return;
+  const restoreFocus = document.activeElement === origin;
   uploadBusy = true;
   renderUploadQueue();
   const panel = $('#uploadPreview');
   previewedUpload = id;
   panel.textContent = 'Preparing local parse-and-chunk preview. Nothing is being indexed.';
+  if (restoreFocus) panel.focus();
   try {
     const response = await authorizedFetch('/api/uploads/preview', {
       method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({upload_id:id}),

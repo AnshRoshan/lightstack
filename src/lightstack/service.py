@@ -22,6 +22,7 @@ from .cache import (
 from .citation_inspection import CitationSnapshots, CitationStale
 from .config import AppConfig, load_config
 from .errors import ConfigError, LightStackError
+from .ingestion.parsers import collect_files
 from .metadata_filters import FilterUnavailable, MetadataFilter
 from .operational_receipts import capture_turn_receipt, observe_turn_event, receipt_profile
 from .pipeline import (
@@ -43,7 +44,7 @@ from .stores.lexical import LEGACY_PROFILE, LexicalStore
 from .stores.sql_catalog import SQLCatalog
 from .stores.vector import VectorStore
 from .types import Answer, RetrievedItem
-from .utils import get_logger
+from .utils import get_logger, new_doc_id
 from .writer_journal import load_writer_manifest
 
 log = get_logger("lightstack.service")
@@ -54,6 +55,41 @@ if TYPE_CHECKING:
 
 class ServiceBusy(LightStackError):
     """A local index operation conflicts with another active operation."""
+
+
+def _status_artifacts_absent(*paths: Path) -> bool:
+    """Prove absence without opening a store; unreadable or dangling paths are unknown."""
+    for path in paths:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return True
+
+
+def _status_table_count(path: Path, table) -> int | None:
+    # Counting via the store's lazy accessor could create a new namespace.
+    if table is None:
+        return 0 if _status_artifacts_absent(path) else None
+    try:
+        return int(table.count_rows())
+    except Exception:
+        return None
+
+
+def _status_sqlite_counts(path: Path, store, keys: tuple[str, ...]) -> dict[str, int | None]:
+    if store is not None:
+        try:
+            return store.stats()
+        except Exception:
+            return dict.fromkeys(keys)
+    # Do not open a cold SQLite store just to count: even a read-only
+    # connection may create WAL sidecars. A remaining sidecar is not absence.
+    artifacts = (path, *(path.with_name(path.name + suffix) for suffix in ("-wal", "-shm", "-journal")))
+    return dict.fromkeys(keys, 0 if _status_artifacts_absent(*artifacts) else None)
 
 
 def _package_version() -> str:
@@ -246,11 +282,14 @@ class LightStack:
 
     @property
     def pipeline(self) -> IngestionPipeline:
+        return self._pipeline_for_files(())
+
+    def _pipeline_for_files(self, retries: tuple[tuple[str, str], ...]) -> IngestionPipeline:
         with self._components_lock:
             if self._pipeline is None:
                 # Do not construct even a lazy provider or vector directory
                 # when the durable journal is not safe for a new writer.
-                load_writer_manifest(self.root)
+                load_writer_manifest(self.root, retry_sources=retries)
                 self._pipeline = IngestionPipeline(
                     self.cfg, self.embeddings, None, self.lexical, self.vector, None,
                     llm_factory=lambda: self.llm, graph_factory=lambda: self.graph,
@@ -286,8 +325,16 @@ class LightStack:
         force: bool = False,
     ) -> IngestStats:
         with self._operation(write=True):
-            load_writer_manifest(self.root)
-            return self.pipeline.ingest_paths(paths, recursive=recursive, enrich=enrich, with_graph=with_graph, force=force)
+            # Freeze exactly the canonical files selected by this operation.
+            # A restart with a relative/absolute alias journal may only be
+            # admitted by the exact selected pending file, not by a generic
+            # pipeline construction or a second, wider directory discovery.
+            files = collect_files(paths, recursive=recursive)
+            retries = tuple((str(path), new_doc_id(str(path))) for path in files)
+            load_writer_manifest(self.root, retry_sources=retries)
+            return self._pipeline_for_files(retries)._ingest_files(
+                files, enrich=enrich, with_graph=with_graph, force=force,
+            )
 
     def enqueue_ingestion_job(
         self, request_id: str, paths: list[str | Path], *, force: bool = False,
@@ -1639,13 +1686,20 @@ class LightStack:
             return self._status()
 
     def _status(self) -> dict[str, Any]:
-        graph_stats: dict[str, int] = {}
-        if not self._graph_is_stale() and self.graph is not None:
-            try:
-                graph_stats = self.graph.stats()
-            except Exception as e:
-                log.warning("graph stats failed: %s", e)
-                graph_stats = {}
+        # Status is an observation, not component admission. In particular,
+        # the cache and recall properties both require an embedding provider.
+        graph_stale = self._graph_is_stale()
+        graph_stats: dict[str, int | None] = {}
+        if self.cfg.graph.enabled and not graph_stale:
+            graph_keys = ("entities", "relations", "communities")
+            if self.cfg.graph.backend == "sqlite":
+                graph = self._graph
+                local_graph = graph if graph is not None and graph.backend == "sqlite" else None
+                graph_stats = _status_sqlite_counts(self.root / "graph.db", local_graph, graph_keys)
+            else:
+                # Never contact a remote graph as part of the status read.
+                graph_stats = dict.fromkeys(graph_keys)
+        cache, recall = self._cache, self._recall
         partial_sources, textless_pages = known_partial_extraction(self.root)
         try:
             self._publication_guard.require()
@@ -1663,14 +1717,23 @@ class LightStack:
             "lexical_docs": self.lexical.count(),
             "vector_chunks": self.vector.count(),
             "graph": graph_stats,
-            "graph_stale": self._graph_is_stale(),
+            "graph_stale": graph_stale,
             "corpus_recovery_required": recovery_required,
             "known_partial_sources": partial_sources,
             "known_textless_pdf_pages": textless_pages,
             "databases": list(self.cfg.databases.keys()),
-            "cache_entries": self.cache.count() if self.cache is not None else 0,
-            "memory": self.memory.stats() if self.memory is not None else {"sessions": 0, "turns": 0},
-            "recall_entries": self.recall.count() if self.recall is not None else 0,
+            "cache_entries": (
+                _status_table_count(self.root / "qcache", cache._table if cache is not None else None)
+                if self.cfg.cache.enabled else 0
+            ),
+            "memory": (
+                _status_sqlite_counts(self.root / "memory.db", self._memory, ("sessions", "turns"))
+                if self.cfg.agent.memory_turns > 0 else {"sessions": 0, "turns": 0}
+            ),
+            "recall_entries": (
+                _status_table_count(self.root / "recall", recall._table if recall is not None else None)
+                if self.cfg.agent.recall_enabled else 0
+            ),
             "auth": bool(self.cfg.server.auth_token),
             "root": str(self.root),
         }

@@ -229,3 +229,55 @@ def test_xlsx_cached_formula_is_refused_without_reading_cached_value(tmp_path):
             archive.writestr(name, raw)
     with pytest.raises(TableError, match="formula"):
         table_stat(path, column="Amount", operation="SUM", sheet="Exact", cell_range="A1:A3")
+
+
+@pytest.mark.parametrize("kind", ["array", "dataTable", "shared"])
+def test_xlsx_cli_refuses_declared_formula_footprint_from_unselected_column(tmp_path, kind):
+    # Owner A2 is outside the rectangle. B2 is a numeric-looking output.
+    path = _xlsx(tmp_path, [["Forecast", "Amount", "Manual"], ["=1+1", 2, 7], [None, 3, 8]])
+    attrs = f't="{kind}" ref="A2:B2"' + (' si="0"' if kind == "shared" else "")
+    _rewrite_formula(path, f'<f {attrs}>1+1</f>')
+
+    args = ["table-stat", str(path), "--sheet", "Exact", "--operation", "SUM"]
+    result = CliRunner().invoke(cli.app, [*args, "--range", "B1:B3", "--column", "Amount"])
+    assert result.exit_code == 2 and not result.stdout, result.output
+    assert "formula range" in result.stderr
+    safe = CliRunner().invoke(cli.app, [*args, "--range", "C1:C3", "--column", "Manual"])
+    assert safe.exit_code == 0, safe.output
+    output = json.loads(safe.stdout)
+    assert output["value"] == "15" and output["participating_ranges"] == ["C2:C3"]
+
+
+def _rewrite_formula(path, replacement):
+    with zipfile.ZipFile(path) as archive:
+        members = {name: archive.read(name) for name in archive.namelist()}
+    sheet = "xl/worksheets/sheet1.xml"
+    original = b"<f>1+1</f>"
+    assert members[sheet].count(original) == 1
+    members[sheet] = members[sheet].replace(original, replacement.encode("ascii"))
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, raw in members.items():
+            archive.writestr(name, raw)
+
+
+@pytest.mark.parametrize("markup", [
+    '<f t="array">1+1</f>',
+    '<f t="dataTable" ref="B2:A2">1+1</f>',
+    '<f t="array" ref="B2:B3">1+1</f>',
+    '<f t="shared" ref="A2:B2">1+1</f>',
+    '<f t="shared" si="8"></f>',
+])
+def test_xlsx_refuses_ambiguous_formula_coverage(tmp_path, markup):
+    path = _xlsx(tmp_path, [["Forecast", "Amount"], ["=1+1", 2]])
+    _rewrite_formula(path, markup)
+    with pytest.raises(TableError, match="formula"):
+        table_stat(path, column="Amount", operation="COUNT", sheet="Exact", cell_range="B1:B2")
+
+
+def test_large_declared_formula_range_checks_bounds_without_enumerating_cells(tmp_path):
+    path = _xlsx(tmp_path, [["Forecast", "Amount", "Manual"], ["=1+1", 2, 7]])
+    _rewrite_formula(path, '<f t="array" ref="A2:B1048576">1+1</f>')
+    with pytest.raises(TableError, match="intersect a declared formula range"):
+        table_stat(path, column="Amount", operation="SUM", sheet="Exact", cell_range="B1:B2")
+    result = table_stat(path, column="Manual", operation="SUM", sheet="Exact", cell_range="C1:C2")
+    assert result["value"] == "7" and result["participating_ranges"] == ["C2"]

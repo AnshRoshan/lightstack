@@ -2,6 +2,8 @@
 
 LightStack's native source-level checks, independently labeled fixed fixtures, and actual runtime acceptance are different evidence. A passing test suite is not a claim that a particular LLM, model artifact, browser, OS, document layout, or private workload is production-qualified. The checks below do not require hosted CI or cloud services. Use a pre-provisioned checkout/environment; do not download models or browser bundles as part of a test.
 
+For issue-by-issue implementation evidence and remaining work, see the dated [issue coverage map](ISSUE-COVERAGE.md). It is not an issue closure or release-readiness decision.
+
 ## 1. Explicit offline preflight
 
 From an already installed environment, select your local configuration explicitly: For a loopback-only starter, use `config.offline.example.yaml` with the exact model IDs already provisioned locally; the general example is hybrid and intentionally fails the strict offline preflight. The starter itself is not a runtime or network-isolation guarantee.
@@ -22,6 +24,8 @@ Run these from the checkout with installed development dependencies (`office` ex
 ```sh
 python -m pytest -q -ra tests/
 node tests/web_ui_console.cjs
+# Optional real loopback HTTP journey (no model, no browser):
+python tests/studio_live_http.py
 ruff check src tests scripts/bench_native_pdf.py scripts/bench_ann_native.py
 ```
 
@@ -46,6 +50,15 @@ python -m pytest -q -ra tests/test_precise_ingestion_locations.py tests/test_pdf
 
 Keep tests for supported behavior. Retire tests only with genuinely removed behavior; add a permanent test for recurring defects. Do not weaken checks to get a green run.
 
+Additional focused checks for optional evidence features:
+
+```sh
+python -m pytest -q -ra tests/test_embedding_roles.py tests/test_pdf_native_layout_inspection.py tests/test_index_chunk_evidence.py tests/test_table_arithmetic.py tests/test_indexed_table_stat.py
+```
+
+The [embedding role profile](EMBEDDING-ROLES.md) requires an installed trusted immutable Sentence Transformers bundle and at least 50 held-out queries across separate disposable generic and role-aware indexes. A declared artifact revision is not a verification of model bytes. No automatic enablement is justified by encoder-spy tests. `inspect-pdf-layout FILE PAGE --native-text-boxes` observes PDFium native text-layer geometry, not visual appearance, reading order or table recognition. Check exact authored regions and unsupported cases in representative local documents. For an independently stopped disposable index, `lightstack index-doctor --root PATH --verify-chunk-evidence` is an optional bounded text/locator parity check, not vector, source or graph authenticity verification. For arithmetic, compare explicit literal cells with deliberately ambiguous formula-derived selections; the latter must be refused.
+
+
 ## 3. Synthetic resource and quality baselines
 
 ```sh
@@ -54,6 +67,8 @@ python -m lightstack.eval.bench --docs 24 --repeats 3 --k 3
 ```
 
 See [research/native PDF results](RESEARCH-AND-PERFORMANCE.md), [efficiency benchmarks](EFFICIENCY-BENCHMARK.md) and [ANN experiment](ANN-BENCHMARK.md) for exact scope and reproduction. These measure real native operations on generated documents with synthetic provider inputs. Do not compare absolute latency across machines, or count repeated queries as independent accuracy labels. For a local native ANN experiment, use only a new explicitly selected disposable destination (see the ANN reproduction command); it writes synthetic indexes and must not target an active root.
+
+See [native replacement churn](NATIVE-CHURN.md) for the opt-in 50-cycle exact-location and rank fixture using a new scratch root. It does not exercise publication, recovery, or real corpus maintenance.
 
 `lightstack score-evidence`, `lightstack retrieval-experiment` and `lightstack score-calibration` accept bounded local annotated inputs. Review the corresponding fixture schema and docs before use. Their aggregate scoring does not prove semantic truth, automatic confidence calibration, or authenticity of supplied annotations.
 
@@ -64,6 +79,16 @@ These are deliberately separate from preflight/source tests because they require
 A browser-only upload and preview smoke can run with the installed Core and no
 model server. Copy the offline starter, select a new disposable absolute index
 root, enable uploads, and set a fresh access token privately. Serve on loopback.
+Status does not initialize model providers or optional stores, even with cache,
+recall, and memory enabled. Known-empty counts are zero; existing but unopened
+optional stores report `null` rather than a guessed count. Already-open local
+stores are counted, while remote graph counts are not probed. The Studio
+displays missing observations as “not observed”. A disabled or stale graph
+remains withheld. This is not a provider availability check. Status does
+not open optional stores as a side effect or prepare them for clearing.
+The existing index reset is not a privacy-erasure operation: unopened
+conversation, recall, and answer-cache records may remain on disk; old
+answer-cache rows are distinguished by the changed corpus revision.
 Stage a fictional CSV containing the header `name,value` and rows `first,10`
 and `second,20`. Verify that protected access is refused without the token, the
 preview reports exact row 2 with `first` and says it is not indexed, and the file

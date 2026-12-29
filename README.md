@@ -76,11 +76,13 @@ by that name (even with a version pin) does not install this repository.
 
 If distributing a local build, install a wheel built from the reviewed checkout
 by its explicit file path. The wheel provides the runtime, not the top-level
-starter configs or benchmark scripts. A source distribution (`.tar.gz`) includes
-those files and [the qualification guide](docs/QUALIFICATION.md); unpack the archive
-to use them. For a disconnected machine, make the build and dependency artifacts
-available in advance. An offline configuration does not make dependency setup
-offline.
+starter configs, benchmark scripts or project lockfile. A source distribution
+(`.tar.gz`) includes those files and [the qualification guide](docs/QUALIFICATION.md).
+From the unpacked source archive, run `uv sync --offline --locked --no-dev` for
+the locked core dependencies, once the compatible Python interpreter, build
+backend and platform dependency artifacts have been provisioned locally. This
+does not bundle dependency wheels or model files. An offline configuration does
+not make dependency setup offline.
 
 To verify the contents of a source distribution without installing or extracting it, run this
 from the checkout (the build backend must already be cached for the offline build):
@@ -173,11 +175,23 @@ The local table arithmetic command reads an explicit CSV/XLSX file and returns e
 lightstack table-stat ./sales.xlsx --sheet Sales --range A1:D20 --column Revenue --operation SUM
 ```
 
-Operations: COUNT, SUM, MIN, MAX, AVG. Blank cells are not zero. Formula cells (even cached), ambiguous/unsafe numeric values and incompatible declared units are rejected. Unit assertions apply only to the selected rectangle; no currency conversion is performed. This is a CLI capability, not an automatic agent tool.
+Operations: COUNT, SUM, MIN, MAX, AVG. Blank cells are not zero. Formula cells (even cached), ambiguous/unsafe numeric values and incompatible declared units are rejected. For XLSX, this includes intersections with declared array, shared and data-table formula ranges, even when the formula starts outside the selection. Unsupported or ambiguous formula-range metadata is refused; this is not a formula engine and does not infer undeclared ranges. Unit assertions apply only to the selected rectangle; no currency conversion is performed. This is a CLI capability, not an automatic agent tool.
 
 The Studio citation inspector retains an answer-scoped, immutable indexed excerpt (128 turns / 2 MiB / 30 min per process) for eligible queries. Historical [S1] references are bound to their original answer; changed committed corpora, expiration or reset make inspection unavailable. Original files are not reopened or checked for external edits. No arbitrary path reads, model calls or persistent evidence-snapshot storage are involved.
 
 For local index diagnosis, run `lightstack index-doctor --root .lightstack` while writers are stopped. It checks bounded manifest, marker and existing index identities/counts, reports healthy/dirty/unknown, and makes no repairs or source/model calls. Healthy means the scoped structural checks passed. Where validated native PDF, selective OCR PDF, or native PowerPoint extraction metadata is present, `physical_coverage` compares observed stored lexical page/slide membership with exact physical ordinals minus recorded residual textless locations. Known divergence is dirty; ambiguous supported metadata or unknown locators is unknown. Legacy, Word and other unqualified formats remain nested coverage unknown without failing unrelated structural checks. This is not source/semantic extraction completeness, graph-row, vector-value, source-freshness, or concurrent-writer verification.
+
+If citations appear inconsistent between keyword and vector results, stop writers and run
+`lightstack index-doctor --root .lightstack --verify-chunk-evidence`. This optional read-only
+check pairs chunk IDs and document IDs, and compares the exact stored title, source label,
+text and serialized locator metadata in Tantivy and LanceDB. It reports only counts:
+a differing field makes the result dirty, and an unstable, ambiguous or incomplete scan
+cannot report a match. The default check still reads only identities and structural metadata
+from the vector store. Input limits are 512 KiB per compared field and 64 MiB total across
+both projections, in addition to the existing row limits; these are not peak memory bounds.
+Neither mode reads the original files or verifies the numeric embeddings, that a locator is
+correct in the original document, or that both stores could not contain the same wrong text.
+
 
 Local logical backup (v1): stop every index writer and close other indexing sessions, then run `lightstack index-backup --root .lightstack --writers-stopped ../my-index-backup.zip`; verify it with `lightstack index-backup-verify ../my-index-backup.zip`. This bounded export (128 MiB payload, 10,000 rows per store) includes only current committed legacy-profile lexical/vector evidence and the committed manifest. Graph data, Unicode/table lexical profiles, dirty/unverified roots, and newer manifest fields outside v1 (including source-byte receipts and cross-reference certificates) are refused. It does not copy historical storage fragments, raw configuration, conversations, model files or derived caches. The unencrypted ZIP still contains sensitive indexed text, vectors and source references: keep it in a protected local location. For modern receipt-bound archives, use `--version 2` explicitly: v2 supports known legacy/Unicode NFC lexical profiles and validates any present source-byte receipts and exact certified raw Markdown link metadata against the indexed records. It refuses table profiles and graph evidence, and excludes jobs, caches and ANN derivatives. Raw logical rows and float32 values are retained; known NFC derived fields are rebuilt deterministically, not arbitrary postings or scores. Neither version proves source authenticity or freshness. A second observation checks that the logical contents and publication marker stayed stable; stopping writers is an operator precondition, not an OS lock. Verification checks internal hashes and structure (not authenticity, source freshness, or restorability). The backup destination must not exist and its filesystem must support atomic hardlinks.
 
@@ -279,11 +293,15 @@ Covers: chunker, parsers, crawler extraction, lexical store, vector store, graph
 
 ## Offline operation and local Studio
 
+For asymmetric retrieval models, see [explicit local query/document encodings](docs/EMBEDDING-ROLES.md). The existing symmetric encoding is still the default.
+
 For a local-first starter with no cloud fallback and no required local model Python extras, copy `config.offline.example.yaml` to a new local configuration and replace both model names with exact IDs already provisioned on your trusted loopback server. No model pull, endpoint probe or runtime qualification is performed by the starter. The general `config.example.yaml` retains its hybrid-mode example.
 
 Local mode uses local embeddings and an Ollama model. Explicit `runtime.offline: true` requires `mode: local`: model endpoints must be explicit loopback URLs, configured local models must be pre-provisioned trusted directories with configuration, tokenizer and safetensors artifacts, and cloud providers, remote databases/graph, web crawling, agent URL fetch and Docling conversion are refused. Use `lightstack runtime-doctor` to inspect configured static readiness without loading models or probing endpoints. Model endpoint readiness and model execution are not proven by static artifact checks. This application policy is not an operating-system network firewall; run a trusted local model server. Native Office is available with the optional lightweight extra. Pre-provision resources before disconnecting. LightStack does not automatically fetch the tiktoken vocabulary: if the exact local cl100k_base vocabulary is absent or invalid, token budgeting uses a conservative UTF-8 byte upper bound. Set `LIGHTSTACK_TOKENIZER_FILE` to an existing correct local vocabulary file if you want exact cl100k token counts. Changing tokenizer or embedding profiles can require re-indexing. Outside strict offline policy, cloud/hybrid modes, explicit website crawl, or a remote database can make authorized network requests; they are not offline operation. Never expose a tokenless service behind a proxy that rewrites the peer or Host to loopback.
 
 For explicit local visual evidence, run `lightstack inspect-pdf-layout ./scan.pdf 1` on one textless physical PDF page. It captures the selected file bytes and reports observed Tesseract word boxes in exact raster pixels, not PDF coordinates or certified reading order. Native text pages are not OCRed. This inspection does not modify the index or establish semantic OCR accuracy; output may contain sensitive recognized text.
+
+For a native text layer, opt in with `lightstack inspect-pdf-layout ./report.pdf 2 --native-text-boxes`. The report distinguishes PDFium's unrotated canvas character boxes from OCR raster word boxes, with the physical page, crop/media intersection, and observed display rotation. This is an observation of PDF text objects, not a visibility check or an inferred table, reading order, or index alignment. Generated separators and whitespace are excluded; unlocated characters are counted, never assigned a guessed or clipped box. Pages beyond the inspection cap are omitted. Use only on explicitly selected files: the local JSON can include their text.
 
 Run `lightstack score-citation-fidelity ./tests/fixtures/citation_fidelity_v1.json` to audit literal excerpts against independently supplied extracted spans. See [citation fidelity](docs/CITATION-FIDELITY.md); unsupported and unlabeled locations are distinct from scored mismatches, and semantic accuracy is not inferred. For a local capability and verification checklist, see [qualification and feature map](docs/QUALIFICATION.md), including `python -m lightstack.qualification --config lightstack.yaml --synthetic`. No real model/browser run is implied by static or synthetic checks.
 

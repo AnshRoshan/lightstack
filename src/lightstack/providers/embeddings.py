@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from abc import ABC, abstractmethod
+from importlib.metadata import PackageNotFoundError, version
+from typing import Literal
 
 import numpy as np
 
-from ..config import EmbeddingConfig
+from ..config import EmbeddingConfig, EmbeddingRoles
 from ..errors import ProviderError
 from ..runtime_policy import local_model_directory, require_local_endpoint
 from ..utils import get_logger
@@ -85,6 +89,75 @@ class SentenceTransformerEmbeddings(EmbeddingProvider):
         return _normalized_matrix(vecs, len(texts), self.dim)
 
 
+EmbeddingRole = Literal["query", "document"]
+
+
+class RoleAwareLocalEmbeddings(SentenceTransformerEmbeddings):
+    """Explicit prompts passed exactly once to the model's task-aware encoder."""
+
+    def __init__(self, model_name: str, batch_size: int, roles: EmbeddingRoles):
+        super().__init__(model_name, batch_size, offline=True)
+        self._roles = roles
+        try:
+            backend_version = version("sentence-transformers")
+        except PackageNotFoundError:
+            backend_version = "uninstalled"
+        policy = {
+            "version": "local-st-roles/v1", "backend_version": backend_version,
+            "model": model_name, "roles": roles.model_dump(),
+            "tasks": ["encode_query", "encode_document"],
+            "pooling": "pinned-artifact-modules", "truncation": "pinned-artifact-tokenizer-and-model",
+            "normalization": "encode-normalize-then-float32-l2/v1",
+        }
+        self._space_key = hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
+
+    @property
+    def roles(self) -> EmbeddingRoles:
+        return self._roles
+
+    @property
+    def space_key(self) -> str:
+        return self._space_key
+
+    def embed(self, texts: list[str]) -> np.ndarray:
+        raise ProviderError("role-aware embeddings require an explicit query or document role")
+
+    def embed_role(self, texts: list[str], role: EmbeddingRole) -> np.ndarray:
+        if role not in ("query", "document"):
+            raise ProviderError("invalid embedding role")
+        if not texts:
+            return np.zeros((0, self.dim or 1), dtype=np.float32)
+        self._ensure()
+        query_encoder = getattr(self._model, "encode_query", None)
+        document_encoder = getattr(self._model, "encode_document", None)
+        if not callable(query_encoder) or not callable(document_encoder):
+            raise ProviderError(
+                "Embedding roles require sentence-transformers with encode_query and encode_document "
+                "(introduced in v5). Use the provisioned locked local extra or omit embedding.roles "
+                "with a separate symmetric index."
+            )
+        encode = query_encoder if role == "query" else document_encoder
+        prompt = self.roles.query_prompt if role == "query" else self.roles.document_prompt
+        # Send raw input and an explicit prompt, even if empty. Do not also
+        # prefix input or fall back to the model's default named prompt.
+        values = encode(
+            texts, prompt=prompt, batch_size=self.batch_size, normalize_embeddings=True,
+            convert_to_numpy=True, show_progress_bar=len(texts) > 128,
+        )
+        return _normalized_matrix(values, len(texts), self.dim)
+
+
+def role_space(provider) -> str | None:
+    return provider.space_key if isinstance(provider, RoleAwareLocalEmbeddings) else None
+
+
+def embed_for(provider, texts: list[str], role: EmbeddingRole) -> np.ndarray:
+    if isinstance(provider, RoleAwareLocalEmbeddings):
+        return provider.embed_role(texts, role)
+    # Existing third-party providers and prepared probe adapters are symmetric.
+    return provider.embed(texts)
+
+
 class OpenAICompatEmbeddings(EmbeddingProvider):
     name = "openai-compatible"
 
@@ -134,6 +207,10 @@ class OpenAICompatEmbeddings(EmbeddingProvider):
 
 
 def make_embedding_provider(cfg: EmbeddingConfig, *, offline: bool = False) -> EmbeddingProvider:
+    if cfg.roles is not None:
+        if not offline or cfg.provider != "sentence-transformers":
+            raise ProviderError("embedding roles require offline local sentence-transformers")
+        return RoleAwareLocalEmbeddings(cfg.model, cfg.batch_size, cfg.roles)
     if cfg.provider == "sentence-transformers":
         return SentenceTransformerEmbeddings(cfg.model, cfg.batch_size, offline=offline)
     if cfg.provider == "openai-compatible":

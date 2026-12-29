@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .providers.embeddings import embed_for, role_space
 from .providers.llm import LLMProvider
 from .utils import get_logger, now_iso
 
@@ -121,12 +122,14 @@ class RecallStore:
                 pa.field("vector", pa.list_(pa.float32(), self.embeddings.dim)),
             ]
         )
-        self._table = db.create_table("qa", schema=schema, mode="create", exist_ok=True)
+        space = role_space(self.embeddings)
+        table_name = "qa" if space is None else f"qa_role_{space}"
+        self._table = db.create_table(table_name, schema=schema, mode="create", exist_ok=True)
         return self._table
 
     def add(self, session: str, question: str, answer: str) -> None:
         try:
-            vec = np.asarray(self.embeddings.embed([question])[0], dtype=np.float32)
+            vec = np.asarray(embed_for(self.embeddings, [question], "query")[0], dtype=np.float32)
             self._ensure_table().add(
                 [{"question": question[:2000], "answer": answer[:8000], "session": session,
                   "ts": now_iso(), "vector": vec}]
@@ -138,7 +141,7 @@ class RecallStore:
         if self.count() == 0:
             return []
         try:
-            qvec = np.asarray(self.embeddings.embed([query])[0], dtype=np.float32)
+            qvec = np.asarray(embed_for(self.embeddings, [query], "query")[0], dtype=np.float32)
             search = self._ensure_table().search(qvec)
             if session is not None:
                 search = search.where("session = '" + session.replace("'", "''") + "'", prefilter=True)

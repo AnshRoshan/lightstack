@@ -269,13 +269,14 @@ def runtime_doctor_command(
 def index_doctor_command(
     config: Path | None = typer.Option(None, "--config", "-c", hidden=True),
     root: Path | None = typer.Option(None, "--root", help="Inspect this explicit local index directory"),
+    verify_chunk_evidence: bool = typer.Option(False, "--verify-chunk-evidence", help="Compare stored text, title, source and locator metadata across both chunk stores."),
 ):
     """Read-only bounded local index inspection (no repair or providers)."""
     from .config import load_config
     from .index_doctor import inspect_index
 
     directory = root if root is not None else load_config(_effective_config(config)).resolved_root()
-    report = inspect_index(directory)
+    report = inspect_index(directory, verify_chunk_evidence=verify_chunk_evidence)
     typer.echo(json.dumps(report, ensure_ascii=True, indent=2))
     if report["status"] != "healthy":
         raise typer.Exit(1)
@@ -666,13 +667,17 @@ def inspect_pdf_layout_command(
     page: int = typer.Argument(..., help="One-based physical PDF page number", min=1, max=2000),
     language: str = typer.Option("eng", "--language", help="Already installed Tesseract language(s)"),
     dpi: int = typer.Option(220, "--dpi", min=96, max=300),
+    native_text_boxes: bool = typer.Option(False, "--native-text-boxes", help="Include native PDF text-layer boxes"),
 ):
-    """Inspect exact textless-page OCR raster boxes locally; no index or model."""
+    """Inspect local page geometry, without touching an index or model."""
     from .ingestion.pdf_layout_inspection import LayoutInspectionError, inspect_pdf_layout
     from .ingestion.pdf_ocr import OcrOptions
 
     try:
-        result = inspect_pdf_layout(file, page, options=OcrOptions(language=language, dpi=dpi))
+        result = inspect_pdf_layout(
+            file, page, options=OcrOptions(language=language, dpi=dpi),
+            native_text_boxes=native_text_boxes,
+        )
     except (LayoutInspectionError, ValueError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(2) from None

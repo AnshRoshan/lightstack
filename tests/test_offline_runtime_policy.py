@@ -204,3 +204,63 @@ def test_runtime_doctor_cli_static_loopback(tmp_path):
     assert report["checks"]["embedding"]["status"] == "unverified"
     assert report["checks"]["llm"]["status"] == "unverified"
     assert report["checks"]["docling"]["status"] == "disabled"
+
+
+@pytest.mark.parametrize(("installed_version", "status", "exit_code"), [
+    ("3.0.0", "missing", 1),
+    ("4.1.1+local", "missing", 1),
+    ("5.0.0", "artifacts-present", 0),
+    ("6.0.0", "artifacts-present", 0),
+    ("5.0.0rc1", "unverified", 0),
+    ("malformed", "unverified", 0),
+    (None, "unverified", 0),
+])
+def test_runtime_doctor_role_metadata_without_model_import(
+    tmp_path, monkeypatch, installed_version, status, exit_code,
+):
+    import json
+    from importlib import metadata
+
+    from typer.testing import CliRunner
+
+    from lightstack import runtime_policy
+    from lightstack.cli import app
+
+    def version(name):
+        assert name == "sentence-transformers"
+        if installed_version is None:
+            raise metadata.PackageNotFoundError(name)
+        return installed_version
+
+    monkeypatch.setattr(metadata, "version", version)
+    monkeypatch.setattr(runtime_policy, "find_spec", lambda _: object())
+    # Only static presence is represented; these are not valid model files.
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "tokenizer.json").write_text("{}")
+    (tmp_path / "model.safetensors").write_bytes(b"fictional")
+    cfg = tmp_path / "runtime.yaml"
+    cfg.write_text(
+        f"mode: local\nruntime: {{offline: true}}\n"
+        f"embedding:\n  provider: sentence-transformers\n  model: '{tmp_path}'\n"
+        f"  roles: {{artifact_revision: '{'a'*64}', query_prompt: 'query: ', document_prompt: 'passage: '}}\n"
+        f"rerank: {{provider: cross-encoder, model: '{tmp_path}'}}\n"
+        "llm: {provider: ollama, model: fixture}\n",
+        encoding="utf-8",
+    )
+    # A model import cannot work even if find_spec has reported discoverability.
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    result = CliRunner().invoke(app, ["--config", str(cfg), "runtime-doctor"])
+    assert result.exit_code == exit_code, result.stdout
+    report = json.loads(result.stdout)
+    assert report["checks"]["embedding"]["status"] == status
+    assert report["checks"]["rerank"]["status"] == "artifacts-present"
+    assert report["checks"]["llm"]["status"] == "unverified"
+    assert str(tmp_path) not in result.stdout
+    # Missing artifacts must remain missing even when version metadata is
+    # unknown; symmetric legacy config must not depend on role metadata.
+    (tmp_path / "tokenizer.json").unlink()
+    result = CliRunner().invoke(app, ["--config", str(cfg), "runtime-doctor"])
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["checks"]["embedding"]["status"] == "missing"
+    assert "directory" in json.loads(result.stdout)["checks"]["embedding"]["detail"]
