@@ -2,6 +2,8 @@
 
 LightStack's native source-level checks, independently labeled fixed fixtures, and actual runtime acceptance are different evidence. A passing test suite is not a claim that a particular LLM, model artifact, browser, OS, document layout, or private workload is production-qualified. The checks below do not require hosted CI or cloud services. Use a pre-provisioned checkout/environment; do not download models or browser bundles as part of a test.
 
+For issue-by-issue implementation evidence and remaining work, see the dated [issue coverage map](ISSUE-COVERAGE.md). It is not an issue closure or release-readiness decision.
+
 ## 1. Explicit offline preflight
 
 From an already installed environment, select your local configuration explicitly: For a loopback-only starter, use `config.offline.example.yaml` with the exact model IDs already provisioned locally; the general example is hybrid and intentionally fails the strict offline preflight. The starter itself is not a runtime or network-isolation guarantee.
