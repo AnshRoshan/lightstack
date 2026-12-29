@@ -394,6 +394,62 @@ def test_prompt_budget_whole_row_trim_projects_ledger_and_citations(monkeypatch)
     assert events[-1]["steps"][0]["requirement_coverage"] == ledger["coverage"]
 
 
+@pytest.mark.parametrize("other_evidence", [False, True])
+def test_budget_withholds_all_requirement_rows_but_retains_coverage(monkeypatch, other_evidence):
+    from test_prompt_budget import Script
+
+    from lightstack.agent.runner import AgentRunner
+    from lightstack.prompt_budget import PromptBudget
+    from lightstack.providers.budgeted_llm import BudgetedLLMProvider
+    from lightstack.types import LLMResult, ToolCall
+
+    calls = [ToolCall("decompose", "decomposed_search", {"question": "gold"})]
+    if other_evidence:
+        calls.insert(0, ToolCall("other", "search_chunks", {"query": "unrelated"}))
+    responses = [LLMResult(tool_calls=calls)]
+    if other_evidence:
+        responses.append(LLMResult("Only unrelated evidence [S1]."))
+    delegate = Script(*responses)
+    llm = BudgetedLLMProvider(delegate, 8192)
+    ctx = ToolContext(requirement_ledger=True, max_steps=2, prompt_budget=PromptBudget(8192, 1024))
+
+    def execute(name, args):
+        if name == "search_chunks":
+            item = _item("other", text="Unrelated evidence")
+            return json.dumps([{"ref": ctx.register(item), "text": item.text}])
+        item = _item("gold", text="x" * 7500)
+        ref = ctx.register(item)
+        ledger = build_requirement_ledger(["gold"], [ProbeObservation("gold", [item])], [(item, ref)])
+        return json.dumps({
+            "results": [{"ref": ref, "text": item.text}],
+            "requirement_ledger": ledger,
+        })
+
+    monkeypatch.setattr("lightstack.agent.runner.make_executor", lambda *a, **kw: execute)
+    events = list(AgentRunner(llm, ctx).run("compare", mode="agentic", stream=False))
+    receipt = next(event for event in events if event["type"] == "tool_end" and event["name"] == "decomposed_search")
+    coverage = receipt["requirement_coverage"]
+    assert receipt["status"] == "failed"
+    assert coverage["total_requirements"] == 1
+    assert coverage["requirements_with_retained_hits"] == 0
+    assert coverage["requirements_without_retained_hits"] == 1
+    assert not coverage["all_have_retained_hits"]
+    assert events[-1]["retrieval_degraded"]
+    assert events[-1]["steps"][-1]["requirement_coverage"] == coverage
+    if not other_evidence:
+        assert events[-1]["error_code"] == "insufficient_prompt_budget"
+        assert not events[-1]["citations"] and len(delegate.calls) == 1
+    else:
+        assert len(delegate.calls) == 2
+        payload = json.loads(delegate.calls[-1][0][-1]["content"])
+        assert payload["results"] == []
+        assert payload["requirement_ledger"]["coverage"] == coverage
+        row = payload["requirement_ledger"]["requirements"][0]
+        assert row["status"] == "withheld" and row["retained_refs"] == []
+        assert row["identified_unique_hits"] == 1
+        assert [c["ref_id"] for c in events[-1]["citations"]] == ["S1"]
+
+
 def test_all_failed_probes_preserve_failed_requirements_without_grading(monkeypatch):
     from types import SimpleNamespace
 

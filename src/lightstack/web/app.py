@@ -9,7 +9,7 @@ from dataclasses import asdict
 from pathlib import Path
 from secrets import compare_digest
 from threading import BoundedSemaphore
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
@@ -93,6 +93,15 @@ class UploadIndexRequest(BaseModel):
 class UploadSelectionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     upload_id: UploadID
+
+
+class QuoteLookupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    document_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$", max_length=128)
+    ready_revision: str = Field(pattern=r"^ready:[a-f0-9]{32}$", min_length=38, max_length=38)
+    quote: str = Field(min_length=1, max_length=1024)
+    record_kind: Literal["chunk", "page"]
 
 
 class EvidencePacketRequest(BaseModel):
@@ -238,6 +247,7 @@ def create_app(service: LightStack | None = None) -> FastAPI:
 
     server = ServerConfig.model_validate(svc.cfg.server.model_dump())
     staging: UploadStaging | None = None
+    quote_slots = BoundedSemaphore(1)
     preview_slots = BoundedSemaphore(2)
     job_status_slots = BoundedSemaphore(1)
 
@@ -302,7 +312,10 @@ def create_app(service: LightStack | None = None) -> FastAPI:
         if request.query_params:
             return _error(400, "Source inventory accepts no paths or query parameters.")
         try:
-            report = svc.source_inventory()
+            if server.quote_lookup_enabled and server.auth_token and server.auth_token.strip():
+                report = svc.source_inventory(include_revision=True)
+            else:
+                report = svc.source_inventory()
         except ServiceBusy:
             return _error(409, _BUSY_ERROR)
         except (InventoryUnavailable, CorpusRecoveryRequired):
@@ -310,6 +323,40 @@ def create_app(service: LightStack | None = None) -> FastAPI:
         except Exception:
             return _error(500, "Indexed source inventory unavailable. Check the local index.")
         return JSONResponse(report, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/quotes/lookup")
+    def lookup_quote(request: Request, req: QuoteLookupRequest) -> JSONResponse:
+        from ..indexed_quote import QuoteUnavailable, lookup_indexed_quote
+
+        if not server.quote_lookup_enabled:
+            return _error(404, "Exact quote lookup is disabled.")
+        if not server.auth_token or not server.auth_token.strip():
+            return _error(403, "Exact quote lookup requires a configured access token.")
+        if request.query_params:
+            return _error(400, "Exact quote lookup accepts no query parameters.")
+        if not quote_slots.acquire(blocking=False):
+            return _error(409, "Exact quote lookup unavailable. Retry later.")
+        try:
+            report = lookup_indexed_quote(
+                svc, req.document_id, req.quote, expected_revision=req.ready_revision,
+                record_kind=req.record_kind, context_chars=0,
+            )
+            # Do not transmit the raw path/title, stored excerpt, or other CLI fields.
+            return JSONResponse({
+                "scope": report["scope"], "document_id": report["document_id"],
+                "ready_revision": report["ready_revision"], "record_kind": report["record_kind"],
+                "offset_convention": report["offset_convention"], "original_checked": False,
+                "occurrences": [
+                    {key: hit[key] for key in ("record_id", "locator", "start_codepoint", "end_codepoint")}
+                    for hit in report["occurrences"]
+                ],
+            })
+        except QuoteUnavailable:
+            return _error(409, "Exact stored scope unavailable. Refresh and explicitly reselect the source.")
+        except Exception:
+            return _error(500, "Exact quote lookup unavailable.")
+        finally:
+            quote_slots.release()
 
     def collection_picker_allowed() -> bool:
         return (

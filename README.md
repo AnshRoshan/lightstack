@@ -70,6 +70,26 @@ cd lightstack
 uv sync --locked             # core: native parsers, indexes, API, CLI and Studio
 ```
 
+Use the locked checkout above for development and qualification. Public PyPI's
+[`lightstack` project](https://pypi.org/project/lightstack/) is unrelated; installing
+by that name (even with a version pin) does not install this repository.
+
+If distributing a local build, install a wheel built from the reviewed checkout
+by its explicit file path. The wheel provides the runtime, not the top-level
+starter configs or benchmark scripts. A source distribution (`.tar.gz`) includes
+those files and [the qualification guide](docs/QUALIFICATION.md); unpack the archive
+to use them. For a disconnected machine, make the build and dependency artifacts
+available in advance. An offline configuration does not make dependency setup
+offline.
+
+To verify the contents of a source distribution without installing or extracting it, run this
+from the checkout (the build backend must already be cached for the offline build):
+
+```sh
+uv build --offline --sdist --out-dir dist
+python scripts/check_sdist_contents.py dist/lightstack-0.1.0.tar.gz
+```
+
 Core does not install PyTorch, CUDA wheels, sentence-transformers or Docling. Add only the capabilities you need:
 
 | Extra | Adds |
@@ -237,6 +257,8 @@ Use `lightstack indexed-table-stat DOC_ID --revision ready:<revision> --column A
 `lightstack index-remove-preview DOC_ID --writers-stopped` is read-only and reports explicit blockers, current membership and future removal prerequisites; optional `--expected-revision` binds the requested generation. It does not delete or authorize removal, inspect the original file or promise privacy erasure. See [removal preview and recovery prerequisites](docs/INDEXED-REMOVAL.md).
 
 Use `lightstack lookup-quote DOC_ID "literal phrase" --revision ready:<revision> --kind chunk` for exact Unicode code-point spans within one selected, current indexed document. Choose chunk or page records explicitly; every overlapping match within the complete bounded stored scope is returned, or the command refuses. It never opens original files, calls a model, normalizes text, joins records or proves original source completeness. Offsets refer to stored record bodies, which can overlap or be truncated.
+
+Studio: enable `server.quote_lookup_enabled` and `server.source_inventory_enabled` **and** configure a bearer token on a trusted local instance. Refresh the indexed source picker, select a document, then enter the literal quote and select its record kind. The authenticated `POST /api/quotes/lookup` requires `document_id`, the selected inventory's `ready_revision`, `quote` and `record_kind`. It returns stored-record IDs, locator and half-open Unicode codepoint spans, never surrounding text or the source path. A stale, dirty, unprovable or over-budget scan refuses rather than returning partial or broadened results. Treat the token as permission to check any known indexed document, not a per-document ACL; locator labels can contain sensitive document text.
 
 Studio optionally supports an explicitly activated exact collection version for direct queries and a separate read-only recorded local ingestion job view. Both default off, require configured bearer authentication even on loopback, and use manual refresh without automatic queries, mutation, or polling. See [collections](docs/COLLECTIONS.md) and [ingestion jobs](docs/INGESTION-JOBS.md).
 

@@ -38,8 +38,15 @@ changed publication; absent document; zero indexed chunks; last document or
 last indexed evidence; inconsistent or oversized native identity inspection;
 known unqualified physical membership; configured or retained graph state;
 unscoped conversation/recall artifacts; or ingestion-job state requiring
-review. The preview checks fixed derivative artifact presence without opening
-their content. An existing job ledger conservatively requires review even
+review. An exact document ID in a saved collection blocks the preview even
+if the collection picker is disabled or the collection is already stale.
+`collection_impact` reports how many referencing definitions would newly
+become stale and how many are stale already; it is null if unverified.
+Collection names, IDs and other members are not returned. This check reads
+only bounded, stable local collection definitions, without rewriting them.
+A sidecar, malformed definition or changed store blocks review. The preview
+checks fixed graph, memory and job artifact presence without opening their
+content. An existing job ledger conservatively requires review even
 if its jobs may already be terminal.
 
 Actual removal requires a separately reviewed durable mutation and recovery

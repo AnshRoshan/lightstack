@@ -61,6 +61,23 @@ See [research/native PDF results](RESEARCH-AND-PERFORMANCE.md), [efficiency benc
 
 These are deliberately separate from preflight/source tests because they require provisioned resources or actual browser interaction.
 
+A browser-only upload and preview smoke can run with the installed Core and no
+model server. Copy the offline starter, select a new disposable absolute index
+root, enable uploads, and set a fresh access token privately. Serve on loopback.
+Stage a fictional CSV containing the header `name,value` and rows `first,10`
+and `second,20`. Verify that protected access is refused without the token, the
+preview reports exact row 2 with `first` and says it is not indexed, and the file
+remains staged until explicitly discarded. Check visible keyboard focus and that
+preview/discard remain reachable at a 320 CSS-pixel viewport. Do not select Index
+or Ask; this journey does not qualify model inference or full accessibility.
+
+For the subsequent real-model test, use the
+[optional seven-request diagnostic](model_diagnostic.md) to separate retrieval
+misses, prompt-budget omissions, generation errors and citation mismatches. Its
+Ollama-specific check disables cloud features in the actual test provider process
+and separately requires blocking outbound network access while preserving
+loopback. No model run or network isolation is proven by preflight.
+
 1. Provision the locked needed extras, exact local models/tokenizer (trusted artifact source), and Tesseract/OCR languages if selected. Keep network access off or independently constrained to the required loopback service. Complete preflight; resolve blockers without enabling cloud fallback. Record installed versions and target hardware privately.
 2. Choose a **disposable** new index root and a small authorized private corpus with predeclared expected source, location, answer or abstention labels. Include at least one each of valid PDF/Office/table source, a genuinely unsupported/missing location, conflicting evidence, and a multi-evidence question relevant to your use. Do not include secrets in fixtures or diagnostics.
 3. Initialize the selected local embedding/reranking and generation providers explicitly. Index the corpus; compare known locations and residual pages using index doctor, exact lexical retrieval, and the same expected labels. Compare actual dense/hybrid versus exact lexical baseline without changing the corpus or model parameters between runs. Measure cold/warm latency, memory, source/locator recall, supported answers, and unknown/abstention counts. Never infer answer quality from index health.
