@@ -115,6 +115,7 @@ class ServerConfig(BaseModel):
     cors_origins: list[str] = Field(default_factory=list, max_length=16)
     max_request_bytes: int = Field(default=256 * 1024, ge=1024, le=1024 * 1024)
     uploads_enabled: bool = False
+    quote_lookup_enabled: bool = Field(default=False, strict=True)  # exact stored locations; bearer required
     source_inventory_enabled: bool = False  # authenticated display-only manifest inventory
     collection_picker_enabled: bool = Field(default=False, strict=True)  # explicit bearer-authenticated Studio scopes
     ingestion_job_status_enabled: bool = Field(default=False, strict=True)  # explicit bearer-authenticated recorded jobs

@@ -235,3 +235,100 @@ def test_derivative_artifact_appearing_during_preview_blocks_even_without_marker
     assert result["ready_revision"] == marker
     assert result["state"] == "blocked"
     assert "unscoped_conversation_or_recall_state_requires_review" in result["blockers"]
+
+
+def test_exact_collection_impact_is_redacted_and_does_not_change_definitions(corpus):
+    from lightstack.document_collections import DocumentCollections
+
+    svc, rows = corpus
+    doc, other = (row["doc_id"] for row in rows)
+    store = DocumentCollections(svc.root)
+    # A previously retained member is missing now. Retain that definition in
+    # the preview instead of silently dropping the missing member.
+    journal = svc.root / "manifest.jsonl"
+    original = journal.read_bytes()
+    historical = {"doc_id": "former", "chunks": 0, "path": "/fictional/historical.md"}
+    journal.write_bytes(original.rstrip(b"\n") + b"\n" + json.dumps(historical).encode() + b"\n")
+    created = [
+        store.create("PRIVATE_STALE_COLLECTION", [doc, "former"]),
+        store.create("PRIVATE_READY_COLLECTION", [doc]),
+        store.create("PRIVATE_OTHER_COLLECTION", [other]),
+    ]
+    journal.write_bytes(original)
+    mark_corpus_revision(svc.root, ready=True)
+    before = _tree(svc.root)
+    report = _preview(svc, doc)
+    assert report["collection_impact"] == {
+        "referencing_definitions": 2, "already_stale": 1, "would_become_stale": 1,
+    }
+    assert report["state"] == "blocked" and report["native_membership_verified"]
+    assert report["blockers"] == ["collection_definitions_reference_selected_document"]
+    assert not report["removal_performed"]
+    encoded = json.dumps(report)
+    for row in created:
+        assert row["name"] not in encoded and row["collection_id"] not in encoded
+    assert other not in encoded and '"former"' not in encoded
+    assert _tree(svc.root) == before
+    for row in created[:2]:
+        store.delete(row["collection_id"], row["version"])
+    reviewed = _preview(svc, doc)
+    assert reviewed["collection_impact"] == {
+        "referencing_definitions": 0, "already_stale": 0, "would_become_stale": 0,
+    }
+    assert reviewed["state"] == "eligible_for_review"
+    assert store.select(created[2]["collection_id"], 1).doc_ids == [other]
+
+
+@pytest.mark.parametrize("case", ["orphan_journal", "wal", "malformed", "symlink"])
+def test_unverified_collection_store_is_not_zero_impact(corpus, case, tmp_path):
+    from lightstack.document_collections import DocumentCollections
+
+    svc, rows = corpus
+    store = DocumentCollections(svc.root)
+    if case == "orphan_journal":
+        store.path.with_name(store.path.name + "-journal").touch()
+    elif case == "wal":
+        store.create("Fictional collection", [rows[0]["doc_id"]])
+        store.path.with_name(store.path.name + "-wal").touch()
+    elif case == "malformed":
+        store.path.write_bytes(b"not a SQLite archive")
+        store.path.chmod(0o600)
+    else:
+        target = tmp_path / "unrelated"
+        target.write_text("PRIVATE_COLLECTION_FILE")
+        store.path.symlink_to(target)
+    before = _tree(svc.root)
+    report = _preview(svc, rows[0]["doc_id"])
+    assert report["collection_impact"] is None
+    assert report["blockers"] == ["collection_membership_unverified"]
+    assert report["state"] == "blocked" and not report["removal_performed"]
+    assert "PRIVATE_COLLECTION_FILE" not in json.dumps(report)
+    assert _tree(svc.root) == before
+
+
+@pytest.mark.parametrize("preexisting", [False, True])
+def test_collection_changes_without_revision_rotation_invalidate_observation(corpus, monkeypatch, preexisting):
+    from lightstack.document_collections import DocumentCollections
+
+    svc, rows = corpus
+    doc, other = (row["doc_id"] for row in rows)
+    store = DocumentCollections(svc.root)
+    if preexisting:
+        prior = store.create("Other only", [other])
+    marker = ready_corpus_revision(svc.root)
+    original = indexed_removal._lexical
+
+    def changed(root):
+        state = original(root)
+        if preexisting:
+            store.update(prior["collection_id"], 1, name="Now selected", doc_ids=[doc])
+        else:
+            store.create("New selection", [doc])
+        return state
+
+    monkeypatch.setattr(indexed_removal, "_lexical", changed)
+    report = _preview(svc, doc, expected_revision=marker)
+    assert report["ready_revision"] == marker
+    assert report["native_membership_verified"]
+    assert report["collection_impact"] is None
+    assert report["state"] == "blocked" and report["blockers"] == ["collection_membership_unverified"]

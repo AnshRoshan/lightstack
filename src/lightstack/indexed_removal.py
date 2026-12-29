@@ -14,14 +14,17 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from .document_collections import COLLECTIONS_FILE, CollectionUnavailable, DocumentCollections
 from .errors import LightStackError
 from .index_doctor import _lexical, _vector
 from .index_physical_coverage import inspect_physical_coverage
+from .local_sqlite_snapshot import LocalSnapshotUnavailable, _no_sidecars
 from .publication_guard import (
     _MAX_MANIFEST_BYTES,
     CorpusRecoveryRequired,
     _bounded_read,
     _check_manifest,
+    _signature,
 )
 from .writer_journal import load_writer_manifest
 
@@ -88,6 +91,7 @@ def preview_indexed_removal(
     blockers: list[str] = []
     revision: str | None = None
     native_verified = False
+    collection_impact: dict[str, int] | None = None
     counts: dict[str, int | None] = {
         "declared_chunks": None,
         "lexical_chunks": None,
@@ -109,6 +113,7 @@ def preview_indexed_removal(
             "state": "blocked" if blockers else "eligible_for_review",
             "native_membership_verified": native_verified,
             "counts": dict(counts),
+            "collection_impact": collection_impact,
             "blockers": list(blockers),
             "required_before_actual_removal": list(_REQUIRED_NEXT),
             "removal_performed": False,
@@ -193,6 +198,28 @@ def preview_indexed_removal(
             block("derived_state_unverified")
 
     observe_derivative_artifacts()
+    # Definitions have independent versions: a collection edit does not rotate
+    # the corpus revision. Observe the fixed store before and after the scan.
+    collection_path = root / COLLECTIONS_FILE
+    collection_checks = (CollectionUnavailable, LocalSnapshotUnavailable, CorpusRecoveryRequired, OSError, RecursionError)
+    try:
+        _no_sidecars(collection_path)
+        collection_before = _signature(collection_path)
+        if collection_before is None:
+            definitions = []
+        else:
+            # Existing bounded, query-only in-memory reader validates all rows.
+            # Do not expose collection names, IDs or unselected member IDs.
+            definitions = DocumentCollections(root).list()["collections"]
+        affected = [row for row in definitions if document_id in row["doc_ids"]]
+        stale = sum(row["status"] == "stale" for row in affected)
+        collection_impact = {
+            "referencing_definitions": len(affected),
+            "already_stale": stale,
+            "would_become_stale": len(affected) - stale,
+        }
+    except collection_checks:
+        block("collection_membership_unverified")
 
     try:
         lex_count, lexical, lexical_pages = _lexical(root)
@@ -245,6 +272,14 @@ def preview_indexed_removal(
     # without changing the corpus marker. Check fixed artifacts again; either
     # observation can conservatively block the advisory preview.
     observe_derivative_artifacts()
+    if collection_impact is not None:
+        try:
+            _no_sidecars(collection_path)
+            if _signature(collection_path) != collection_before:
+                raise CollectionUnavailable("Collection definitions changed during preview.")
+        except collection_checks:
+            collection_impact = None
+            block("collection_membership_unverified")
     try:
         if (
             _bounded_read(root / "cache-revision", 64) != marker
@@ -257,4 +292,8 @@ def preview_indexed_removal(
         revision = None
         native_verified = False
         block("publication_changed_during_preview")
+    if revision is None:
+        collection_impact = None
+    elif collection_impact is not None and collection_impact["referencing_definitions"]:
+        block("collection_definitions_reference_selected_document")
     return result()

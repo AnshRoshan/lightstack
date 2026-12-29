@@ -230,7 +230,7 @@ def _manifest_rows(data: bytes) -> list[dict[str, Any]]:
     return sorted(sources, key=lambda row: row["doc_id"])
 
 
-def inspect_sources(root: Path) -> dict[str, Any]:
+def inspect_sources(root: Path, *, include_revision: bool = False) -> dict[str, Any]:
     """Return a sanitized manifest inventory only from an unchanged ready publication."""
     root = Path(root)
     try:
@@ -256,6 +256,7 @@ def inspect_sources(root: Path) -> dict[str, Any]:
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
         raise InventoryUnavailable("Indexed source inventory could not be read safely.") from None
     return {
+        **({"ready_revision": marker.decode("ascii")} if include_revision else {}),
         "scope": "committed_manifest_only",
         "state": "ready",
         "source_count": len(sources),

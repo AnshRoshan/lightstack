@@ -45,6 +45,7 @@ server:
   auth_token: null  # supply LIGHTSTACK_AUTH_TOKEN privately when enabling Studio controls
   cors_origins: []
   uploads_enabled: false
+  quote_lookup_enabled: false  # Studio also needs source inventory; token always required
   source_inventory_enabled: false
   collection_picker_enabled: false
   ingestion_job_status_enabled: false

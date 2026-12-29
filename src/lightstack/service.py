@@ -690,13 +690,13 @@ class LightStack:
                     raise CitationStale()
             return packet
 
-    def source_inventory(self) -> dict[str, Any]:
+    def source_inventory(self, *, include_revision: bool = False) -> dict[str, Any]:
         """Read committed display-only source records, never original files."""
         from .source_inventory import inspect_sources
 
         with self._operation():
             self._publication_guard.require()
-            return inspect_sources(self.root)
+            return inspect_sources(self.root, include_revision=include_revision)
 
     def preview_indexed_removal(
         self, document_id: str, *, expected_revision: str | None = None,

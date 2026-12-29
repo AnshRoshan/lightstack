@@ -21,7 +21,7 @@ class Node {
  insertAdjacentHTML(_,s){this._html+=s}
  querySelector(s){if(s==='.bubble'){if(!this.bubble){this.bubble=new Node('bubble');bubbles.push(this.bubble)}return this.bubble} if(s==='.trace:last-of-type')return this.children.filter(x=>x.className==='trace').at(-1)||null;return null}
 }
-const map={};const bubbles=[];for(const s of ['#messages','#srcList','#mode','#status','#sysInfo','#modeDesc','#ask','#q','#send','#btnIndex','#idxLog','#idxPaths','#idxRecursive','#idxEnrich','#idxGraph','#btnCrawl','#crawlLog','#crawlUrl','#crawlDepth','#crawlMax','#citationInspector','#citationHeading','#citationDetail','#citationBack','#packetSelection','#packetToggle','#packetExport','#packetMessage','#packetIncludeAnswer','#recordAnswerPacket','#uploadFiles','#uploadAvailability','#uploadDrop','#uploadSelected','#uploadQueue','#uploadPreview','#uploadLog','#stageUploads','#indexUploads','#metadataFilters','#filterSummary','#filterError','#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel','#sourceInventoryPicker','#sourceInventoryStatus','#refreshSourceInventory','#addInventorySource','#collectionFilters','#collectionSummary','#collectionPicker','#refreshCollections','#activateCollection','#clearCollection','#collectionInventoryStatus','#activeCollectionStatus','#collectionError','#refreshRecordedJobs','#recordedJobsStatus','#recordedJobsList'])map[s]=new Node(s);
+const map={};const bubbles=[];for(const s of ['#messages','#srcList','#mode','#status','#sysInfo','#modeDesc','#ask','#q','#send','#btnIndex','#idxLog','#idxPaths','#idxRecursive','#idxEnrich','#idxGraph','#btnCrawl','#crawlLog','#crawlUrl','#crawlDepth','#crawlMax','#citationInspector','#citationHeading','#citationDetail','#citationBack','#packetSelection','#packetToggle','#packetExport','#packetMessage','#packetIncludeAnswer','#recordAnswerPacket','#uploadFiles','#uploadAvailability','#uploadDrop','#uploadSelected','#uploadQueue','#uploadPreview','#uploadLog','#stageUploads','#indexUploads','#metadataFilters','#filterSummary','#filterError','#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel','#quotePanel','#quoteText','#quoteKind','#quoteLookup','#quoteStatus','#quoteHits','#sourceInventoryPicker','#sourceInventoryStatus','#refreshSourceInventory','#addInventorySource','#collectionFilters','#collectionSummary','#collectionPicker','#refreshCollections','#activateCollection','#clearCollection','#collectionInventoryStatus','#activeCollectionStatus','#collectionError','#refreshRecordedJobs','#recordedJobsStatus','#recordedJobsList'])map[s]=new Node(s);
 map['#collectionPicker'].value='';
 for(const s of ['#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel'])map[s].value='';
 const document={body:new Node('body'),querySelector:s=>map[s]||new Node(s),querySelectorAll:()=>[],createElement:()=>new Node(),createTextNode:s=>{const n=new Node('text');n.textContent=s;return n},getElementById:()=>null};
@@ -284,6 +284,34 @@ const response=(status,contentType='application/json',body='')=>({status,ok:stat
  assert.equal(map['#sourceInventoryPicker'].children.length,1);
  assert.ok(map['#sourceInventoryStatus'].textContent.includes('unavailable'));
 
+
+ // Exact quote UI needs an explicitly selected current inventory revision; no background lookup or alternate query.
+ assert.equal(map['#quotePanel'].hidden,true);
+ const quoteRev='ready:'+'c'.repeat(32), quote='<svg>🧪';
+ fetchImpl=async(url)=>{assert.equal(url,'/api/sources');return response(200,'application/json',JSON.stringify({...inventoryReport,ready_revision:quoteRev}))};
+ await context.api.refreshSourceInventory();
+ assert.equal(map['#quotePanel'].hidden,false);
+ map['#quoteText'].value=quote;map['#quoteKind'].value='chunk';map['#quoteText'].listeners.input();
+ assert.equal(map['#quoteLookup'].disabled,true);
+ map['#sourceInventoryPicker'].value='doc-C';map['#sourceInventoryPicker'].listeners.change();
+ assert.equal(map['#quoteLookup'].disabled,false);
+ const quoteReport={scope:'complete-bounded-current-stored-records-only',original_checked:false,
+   offset_convention:'zero-based-half-open-unicode-codepoints-in-each-stored-record',document_id:'doc-C',ready_revision:quoteRev,
+   record_kind:'chunk',occurrences:[{record_id:'record',locator:{kind:'section',section:'<img>'},start_codepoint:1,end_codepoint:7}]};
+ fetchImpl=async(url,opts)=>{assert.equal(url,'/api/quotes/lookup');assert.equal(opts.headers.Authorization,'Bearer TEST-TOKEN');
+   assert.deepEqual(JSON.parse(opts.body),{document_id:'doc-C',ready_revision:quoteRev,record_kind:'chunk',quote});
+   return response(200,'application/json',JSON.stringify(quoteReport))};
+ await map['#quoteLookup'].listeners.click();
+ assert.ok(map['#quoteStatus'].textContent.includes('Original file not checked'));
+ assert.ok(map['#quoteHits'].children[0].textContent.includes('<img>'));assert.equal(map['#quoteHits'].children[0].setHTML,0);
+ let releaseQuote;fetchImpl=async()=>new Promise(resolve=>{releaseQuote=resolve});
+ const oldQuote=map['#quoteLookup'].listeners.click();
+ map['#sourceInventoryPicker'].value='doc-D';map['#sourceInventoryPicker'].listeners.change();
+ releaseQuote(response(200,'application/json',JSON.stringify(quoteReport)));await oldQuote;
+ assert.equal(map['#quoteHits'].children.length,0);
+ fetchImpl=async()=>response(409);await map['#quoteLookup'].listeners.click();
+ assert.equal(map['#sourceInventoryPicker'].value,'');assert.equal(map['#quoteLookup'].disabled,true);
+ assert.equal(map['#filterDocs'].value,'doc-C');
 
  // Explicit collection picker never defaults, broadens, uses history or activates stale rows.
  for (const field of ['#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel']) map[field].value='';

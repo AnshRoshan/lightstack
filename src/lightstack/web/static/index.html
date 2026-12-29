@@ -162,6 +162,15 @@
         <button type="button" id="refreshSourceInventory">Refresh indexed sources</button>
         <button type="button" id="addInventorySource" disabled>Add exact document ID</button>
         <p id="sourceInventoryStatus" class="kv" role="status" aria-live="polite">Optional manifest-only inventory; refresh explicitly. Counts are indexed declarations, not source verification.</p>
+        <details id="quotePanel" hidden style="grid-column:1/-1">
+          <summary>Find an exact quote in the selected indexed source</summary>
+          <p class="kv">Searches stored records only, not the original file. Overlapping records can repeat the same text. This does not ask a model or change chat filters.</p>
+          <label>Exact text (including spaces)<textarea id="quoteText" rows="2" maxlength="2048"></textarea></label>
+          <label>Stored record kind<select id="quoteKind"><option value="chunk">Chunk</option><option value="page">Parent / page</option></select></label>
+          <button id="quoteLookup" type="button" disabled>Find exact locations</button>
+          <p id="quoteStatus" role="status" aria-live="polite"></p>
+          <ol id="quoteHits"></ol>
+        </details>
         <label>Location kind<select id="filterKind"><option value="">Any</option><option value="page">Page</option><option value="slide">Slide</option><option value="section">Section</option><option value="sheet">Sheet</option><option value="csv">CSV</option></select></label>
         <label>Start page/slide/row<input type="number" min="1" id="filterStart"></label>
         <label>End page/slide/row<input type="number" min="1" id="filterEnd"></label>
@@ -756,10 +765,16 @@ function safeQueryError(code) {
 }
 
 let inventoryGeneration = 0;
+let quoteGeneration = 0;
+let quoteRevision = null;
+const quoteReadyRevision = /^ready:[0-9a-f]{32}$/;
 let availableInventoryIds = new Set();
 const inventoryIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
 function clearSourceInventory(message) {
   availableInventoryIds = new Set();
+  quoteRevision = null;
+  $('#quotePanel').hidden = true;
+  resetQuoteLookup();
   const picker = $('#sourceInventoryPicker');
   picker.replaceChildren();
   const placeholder = document.createElement('option');
@@ -822,6 +837,9 @@ async function refreshSourceInventory() {
       picker.appendChild(option);
     }
     availableInventoryIds = seen;
+    quoteRevision = typeof report.ready_revision === 'string' && quoteReadyRevision.test(report.ready_revision) ?
+      report.ready_revision : null;
+    $('#quotePanel').hidden = !quoteRevision;
     picker.value = '';
     picker.disabled = !rows.length;
     $('#sourceInventoryStatus').textContent = rows.length ?
@@ -858,7 +876,63 @@ $('#refreshSourceInventory').addEventListener('click', refreshSourceInventory);
 $('#addInventorySource').addEventListener('click', addInventorySource);
 $('#sourceInventoryPicker').addEventListener('change', () => {
   $('#addInventorySource').disabled = !availableInventoryIds.has($('#sourceInventoryPicker').value);
+  resetQuoteLookup();
 });
+
+function resetQuoteLookup() {
+  quoteGeneration++;
+  $('#quoteStatus').textContent = '';
+  $('#quoteHits').replaceChildren();
+  const length = Array.from($('#quoteText').value).length;
+  $('#quoteLookup').disabled = !quoteRevision || !availableInventoryIds.has($('#sourceInventoryPicker').value) ||
+    !['chunk','page'].includes($('#quoteKind').value) || length < 1 || length > 1024;
+}
+async function lookupQuote() {
+  resetQuoteLookup();
+  if ($('#quoteLookup').disabled) return;
+  const token = quoteGeneration;
+  const request = {document_id:$('#sourceInventoryPicker').value, ready_revision:quoteRevision,
+    record_kind:$('#quoteKind').value, quote:$('#quoteText').value};
+  const status = $('#quoteStatus');
+  $('#quoteLookup').disabled = true;
+  status.textContent = 'Checking exact stored locations…';
+  try {
+    const res = await authorizedFetch('/api/quotes/lookup', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(request)});
+    if (token !== quoteGeneration) return;
+    if (res.status === 409) {
+      clearSourceInventory('Quote scope unavailable: refresh inventory and explicitly reselect a source.');
+      return;
+    }
+    if (!res.ok) throw Error();
+    const report = await res.json();
+    if (token !== quoteGeneration) return;
+    if (report.scope !== 'complete-bounded-current-stored-records-only' || report.original_checked !== false ||
+      report.document_id !== request.document_id || report.ready_revision !== request.ready_revision ||
+      report.record_kind !== request.record_kind ||
+      report.offset_convention !== 'zero-based-half-open-unicode-codepoints-in-each-stored-record' ||
+      !Array.isArray(report.occurrences) || report.occurrences.length > 256) throw Error();
+    const width = Array.from(request.quote).length;
+    const nodes = report.occurrences.map(hit => {
+      if (!hit || typeof hit.record_id !== 'string' || !inventoryIdPattern.test(hit.record_id) ||
+        !Number.isSafeInteger(hit.start_codepoint) || !Number.isSafeInteger(hit.end_codepoint) ||
+        hit.start_codepoint < 0 || hit.end_codepoint - hit.start_codepoint !== width) throw Error();
+      const li = document.createElement('li');
+      li.textContent = citationLocation(hit.locator) + ' · ' + request.record_kind + ' ' + hit.record_id +
+        ' · codepoints [' + hit.start_codepoint + ', ' + hit.end_codepoint + ')';
+      return li;
+    });
+    $('#quoteHits').replaceChildren(...nodes);
+    status.textContent = nodes.length + ' matches in selected stored records. Original file not checked.';
+  } catch {
+    if (token === quoteGeneration) status.textContent = 'Exact quote lookup unavailable; no result.';
+  } finally {
+    if (token === quoteGeneration) $('#quoteLookup').disabled = false;
+  }
+}
+$('#quoteText').addEventListener('input', resetQuoteLookup);
+$('#quoteKind').addEventListener('change', resetQuoteLookup);
+$('#quoteLookup').addEventListener('click', lookupQuote);
 
 const filterFields = ['#filterDocs','#filterKind','#filterStart','#filterEnd','#filterColStart','#filterColEnd','#filterLabel'];
 function readMetadataFilter() {

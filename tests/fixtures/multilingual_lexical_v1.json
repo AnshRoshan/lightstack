@@ -1,0 +1,33 @@
+{
+  "rows": [
+    ["hi-handbook", "handbook-hi.pdf", 3, "नीति सुरक्षा कानून पर लागू होती है।"],
+    ["hi-handbook", "handbook-hi.pdf", 8, "नीता नीता सुरक्षी सुरक्षी कानान कानान"],
+    ["hi-supplement", "supplement-hi.pdf", 3, "प्रवेशी प्रवेशी नई व्यवस्था"],
+    ["hi-notice", "notice-hi.pdf", 3, "प्रवेश केवल पंजीकृत सदस्यों के लिए है।"],
+    ["bn-notice", "notice-bn.pdf", 5, "নিরাপত্তা নীতি"],
+    ["bn-memo", "memo-bn.pdf", 5, "নিরাপত্তী নিরাপত্তী নীতা নীতা"],
+    ["ar-guide", "guide-ar.pdf", 2, "عَرَبِيّ دليل"],
+    ["ar-memo", "memo-ar.pdf", 2, "عربي عربي"],
+    ["fr-menu", "menu-fr.pdf", 6, "café spécial"],
+    ["fr-memo", "memo-fr.pdf", 6, "cafe cafe cafe"],
+    ["el-guide", "guide-el.pdf", 9, "Ελλάδα υψηλή"],
+    ["ko-guide", "guide-ko.pdf", 4, "한글 안내"],
+    ["zh-notice", "notice-zh.pdf", 7, "北京图书馆"]
+  ],
+  "cases": [
+    ["hindi-policy", "नीति", ["hi-handbook", "handbook-hi.pdf", 3]],
+    ["hindi-safety", "सुरक्षा", ["hi-handbook", "handbook-hi.pdf", 3]],
+    ["hindi-law", "कानून", ["hi-handbook", "handbook-hi.pdf", 3]],
+    ["hindi-entry", "प्रवेश", ["hi-notice", "notice-hi.pdf", 3]],
+    ["bengali-safety", "নিরাপত্তা", ["bn-notice", "notice-bn.pdf", 5]],
+    ["bengali-policy", "নীতি", ["bn-notice", "notice-bn.pdf", 5]],
+    ["arabic-diacritics", "عَرَبِيّ", ["ar-guide", "guide-ar.pdf", 2]],
+    ["french-nfc", "café", ["fr-menu", "menu-fr.pdf", 6]],
+    ["greek-nfc", "Ελλάδα", ["el-guide", "guide-el.pdf", 9]],
+    ["korean-nfc", "한글", ["ko-guide", "guide-ko.pdf", 4]],
+    ["chinese-whole-token", "北京图书馆", ["zh-notice", "notice-zh.pdf", 7]],
+    ["unsupported-chinese-segmentation", "图书馆", null],
+    ["unsupported-translation", "library", null],
+    ["unsupported-transliteration", "kanoon", null]
+  ]
+}

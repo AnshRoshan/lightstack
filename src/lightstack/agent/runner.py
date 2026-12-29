@@ -193,7 +193,9 @@ def _fit_observation(
         try:
             if budget.fits(render(payload([])), tools):
                 kept = budget.select_segments(rows, lambda selected: render(payload(selected)), tools)
-                if kept:
+                # If every row is withheld, a fitting validated ledger can
+                # still distinguish retrieved-but-omitted from absent evidence.
+                if kept or (isinstance(parsed, dict) and "requirement_ledger" in parsed):
                     refs = {row["ref"] for row in kept if isinstance(row.get("ref"), str)}
                     return payload(kept), refs
         except ValueError:
@@ -378,7 +380,10 @@ class AgentRunner:
                                             self.ctx.citations[key] = prior[key]
                                         else:
                                             del self.ctx.citations[key]
-                                if not refs and observation == _WITHHELD:
+                                if not refs and (
+                                    observation == _WITHHELD
+                                    or (call.name == "decomposed_search" and self.ctx.requirement_ledger)
+                                ):
                                     status = "failed"
                         receipt = (
                             _requirement_receipt(observation)

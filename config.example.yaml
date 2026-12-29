@@ -101,6 +101,7 @@ server:
   cors_origins: []          # exact origins only; empty = same-origin Studio
   max_request_bytes: 262144 # JSON request body limit
   uploads_enabled: false    # staged local files; explicit indexing requires runtime.offline: true
+  quote_lookup_enabled: false  # Studio also needs source inventory; token always required
   source_inventory_enabled: false  # authenticated manifest-only source picker; manual refresh
   collection_picker_enabled: false  # requires index.document_collections_enabled and a configured bearer token
   ingestion_job_status_enabled: false  # explicit read-only recorded jobs; configured bearer token required

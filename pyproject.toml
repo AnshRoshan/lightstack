@@ -80,7 +80,19 @@ path = "src/lightstack/__init__.py"
 packages = ["src/lightstack"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/", "tests/", "docs/", "examples/", "README.md", "LICENSE", "config.example.yaml"]
+include = [
+    "src/",
+    "tests/",
+    "docs/",
+    "examples/",
+    "README.md",
+    "LICENSE",
+    "config.example.yaml",
+    "config.offline.example.yaml",
+    "scripts/bench_native_pdf.py",
+    "scripts/bench_ann_native.py",
+    "scripts/check_sdist_contents.py",
+]
 
 [tool.ruff]
 line-length = 100
