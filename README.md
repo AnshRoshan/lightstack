@@ -76,11 +76,13 @@ by that name (even with a version pin) does not install this repository.
 
 If distributing a local build, install a wheel built from the reviewed checkout
 by its explicit file path. The wheel provides the runtime, not the top-level
-starter configs or benchmark scripts. A source distribution (`.tar.gz`) includes
-those files and [the qualification guide](docs/QUALIFICATION.md); unpack the archive
-to use them. For a disconnected machine, make the build and dependency artifacts
-available in advance. An offline configuration does not make dependency setup
-offline.
+starter configs, benchmark scripts or project lockfile. A source distribution
+(`.tar.gz`) includes those files and [the qualification guide](docs/QUALIFICATION.md).
+From the unpacked source archive, run `uv sync --offline --locked --no-dev` for
+the locked core dependencies, once the compatible Python interpreter, build
+backend and platform dependency artifacts have been provisioned locally. This
+does not bundle dependency wheels or model files. An offline configuration does
+not make dependency setup offline.
 
 To verify the contents of a source distribution without installing or extracting it, run this
 from the checkout (the build backend must already be cached for the offline build):

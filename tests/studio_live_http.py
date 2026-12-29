@@ -53,10 +53,8 @@ def run():
             "llm": {"provider": "ollama", "base_url": endpoint, "model": "unused"},
             "rerank": {"provider": "none"},
             "graph": {"enabled": False},
-            "cache": {"enabled": False, "evidence_enabled": False},
-            # Status consults RecallStore, which constructs the embedding provider
-            # if recall_enabled is true (the default). Explicit no-model fixture.
-            "agent": {"memory_turns": 0, "recall_enabled": False},
+            # Leave cache, recall and memory at their defaults. Status must not
+            # construct an embedding provider or initialize optional local stores.
             "generation": {"trace_enabled": False},
             "databases": {},
             "ocr": {"enabled": False},
@@ -163,8 +161,15 @@ def run():
                 assert post("/api/uploads/discard", selection)["ok"] is True
                 post("/api/uploads/preview", selection, 404)  # Discarded lease must never preview.
                 assert json.loads(check("/api/uploads", 200))["uploads"] == []
+                check("/api/status", 401, authorized=False)
                 status = json.loads(check("/api/status", 200))
                 assert status["vector_chunks"] == status["lexical_docs"] == 0
+                assert status["cache_entries"] == status["recall_entries"] == 0
+                assert status["memory"] == {"sessions": 0, "turns": 0}
+                assert not any(
+                    (root / "index" / name).exists()
+                    for name in ("qcache", "recall", "memory.db", "graph.db")
+                )
                 assert not select.select([sentinel], [], [], 0)[0], (
                     "Configured model endpoint was contacted"
                 )

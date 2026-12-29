@@ -68,6 +68,8 @@ python -m lightstack.eval.bench --docs 24 --repeats 3 --k 3
 
 See [research/native PDF results](RESEARCH-AND-PERFORMANCE.md), [efficiency benchmarks](EFFICIENCY-BENCHMARK.md) and [ANN experiment](ANN-BENCHMARK.md) for exact scope and reproduction. These measure real native operations on generated documents with synthetic provider inputs. Do not compare absolute latency across machines, or count repeated queries as independent accuracy labels. For a local native ANN experiment, use only a new explicitly selected disposable destination (see the ANN reproduction command); it writes synthetic indexes and must not target an active root.
 
+See [native replacement churn](NATIVE-CHURN.md) for the opt-in 50-cycle exact-location and rank fixture using a new scratch root. It does not exercise publication, recovery, or real corpus maintenance.
+
 `lightstack score-evidence`, `lightstack retrieval-experiment` and `lightstack score-calibration` accept bounded local annotated inputs. Review the corresponding fixture schema and docs before use. Their aggregate scoring does not prove semantic truth, automatic confidence calibration, or authenticity of supplied annotations.
 
 ## 4. Explicit real-app acceptance (operator's local machine)
@@ -76,7 +78,17 @@ These are deliberately separate from preflight/source tests because they require
 
 A browser-only upload and preview smoke can run with the installed Core and no
 model server. Copy the offline starter, select a new disposable absolute index
-root, enable uploads, disable cache and recall (`agent.recall_enabled: false`, `agent.memory_turns: 0`) for this model-free fixture, and set a fresh access token privately. Serve on loopback.
+root, enable uploads, and set a fresh access token privately. Serve on loopback.
+Status does not initialize model providers or optional stores, even with cache,
+recall, and memory enabled. Known-empty counts are zero; existing but unopened
+optional stores report `null` rather than a guessed count. Already-open local
+stores are counted, while remote graph counts are not probed. The Studio
+displays missing observations as “not observed”. A disabled or stale graph
+remains withheld. This is not a provider availability check. Status does
+not open optional stores as a side effect or prepare them for clearing.
+The existing index reset is not a privacy-erasure operation: unopened
+conversation, recall, and answer-cache records may remain on disk; old
+answer-cache rows are distinguished by the changed corpus revision.
 Stage a fictional CSV containing the header `name,value` and rows `first,10`
 and `second,20`. Verify that protected access is refused without the token, the
 preview reports exact row 2 with `first` and says it is not indexed, and the file

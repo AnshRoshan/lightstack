@@ -11,7 +11,10 @@ REQUIRED = frozenset(
         "config.offline.example.yaml",
         "docs/QUALIFICATION.md",
         "scripts/bench_ann_native.py",
+        "scripts/bench_native_churn.py",
+        "docs/NATIVE-CHURN.md",
         "scripts/bench_native_pdf.py",
+        "uv.lock",
     }
 )
 
@@ -50,7 +53,7 @@ def main() -> None:
         if invalid:
             details.append("not a unique non-empty regular file: " + ", ".join(sorted(invalid)))
         parser.error("; ".join(details))
-    print("PASS: source archive includes both configs, qualification guide and both benchmarks.")
+    print("PASS: source archive includes the lockfile, both configs, qualification and churn guides, and native benchmarks.")
 
 
 if __name__ == "__main__":

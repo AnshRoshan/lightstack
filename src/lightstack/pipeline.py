@@ -397,15 +397,20 @@ class IngestionPipeline:
         self.lexical = lexical
         self.vector = vector
         self.graph = graph
-        self._llm_factory = llm_factory
+        self._llm_factory = llm_factory if llm is None else None
+        self._llm_window = cfg.llm.context_window_tokens
         self._graph_factory = graph_factory
         self.manifest_path = cfg.resolved_root() / "manifest.jsonl"
 
     def _require_llm(self) -> LLMProvider:
-        if self.llm is None:
-            if self._llm_factory is None:
-                raise ProviderError("An LLM is required for graph extraction or enrichment.")
+        window = self.cfg.llm.context_window_tokens
+        # The service factory owns the budget wrapper as well as the provider.
+        # Re-resolve on a budget change, not for every chunk or plain ingest.
+        if self._llm_factory is not None and (self.llm is None or window != self._llm_window):
             self.llm = self._llm_factory()
+            self._llm_window = window
+        if self.llm is None:
+            raise ProviderError("An LLM is required for graph extraction or enrichment.")
         return self.llm
 
     def _get_graph(self) -> GraphStore | None:

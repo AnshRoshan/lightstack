@@ -57,6 +57,41 @@ class ServiceBusy(LightStackError):
     """A local index operation conflicts with another active operation."""
 
 
+def _status_artifacts_absent(*paths: Path) -> bool:
+    """Prove absence without opening a store; unreadable or dangling paths are unknown."""
+    for path in paths:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return True
+
+
+def _status_table_count(path: Path, table) -> int | None:
+    # Counting via the store's lazy accessor could create a new namespace.
+    if table is None:
+        return 0 if _status_artifacts_absent(path) else None
+    try:
+        return int(table.count_rows())
+    except Exception:
+        return None
+
+
+def _status_sqlite_counts(path: Path, store, keys: tuple[str, ...]) -> dict[str, int | None]:
+    if store is not None:
+        try:
+            return store.stats()
+        except Exception:
+            return dict.fromkeys(keys)
+    # Do not open a cold SQLite store just to count: even a read-only
+    # connection may create WAL sidecars. A remaining sidecar is not absence.
+    artifacts = (path, *(path.with_name(path.name + suffix) for suffix in ("-wal", "-shm", "-journal")))
+    return dict.fromkeys(keys, 0 if _status_artifacts_absent(*artifacts) else None)
+
+
 def _package_version() -> str:
     try:
         from importlib.metadata import version
@@ -1651,13 +1686,20 @@ class LightStack:
             return self._status()
 
     def _status(self) -> dict[str, Any]:
-        graph_stats: dict[str, int] = {}
-        if not self._graph_is_stale() and self.graph is not None:
-            try:
-                graph_stats = self.graph.stats()
-            except Exception as e:
-                log.warning("graph stats failed: %s", e)
-                graph_stats = {}
+        # Status is an observation, not component admission. In particular,
+        # the cache and recall properties both require an embedding provider.
+        graph_stale = self._graph_is_stale()
+        graph_stats: dict[str, int | None] = {}
+        if self.cfg.graph.enabled and not graph_stale:
+            graph_keys = ("entities", "relations", "communities")
+            if self.cfg.graph.backend == "sqlite":
+                graph = self._graph
+                local_graph = graph if graph is not None and graph.backend == "sqlite" else None
+                graph_stats = _status_sqlite_counts(self.root / "graph.db", local_graph, graph_keys)
+            else:
+                # Never contact a remote graph as part of the status read.
+                graph_stats = dict.fromkeys(graph_keys)
+        cache, recall = self._cache, self._recall
         partial_sources, textless_pages = known_partial_extraction(self.root)
         try:
             self._publication_guard.require()
@@ -1675,14 +1717,23 @@ class LightStack:
             "lexical_docs": self.lexical.count(),
             "vector_chunks": self.vector.count(),
             "graph": graph_stats,
-            "graph_stale": self._graph_is_stale(),
+            "graph_stale": graph_stale,
             "corpus_recovery_required": recovery_required,
             "known_partial_sources": partial_sources,
             "known_textless_pdf_pages": textless_pages,
             "databases": list(self.cfg.databases.keys()),
-            "cache_entries": self.cache.count() if self.cache is not None else 0,
-            "memory": self.memory.stats() if self.memory is not None else {"sessions": 0, "turns": 0},
-            "recall_entries": self.recall.count() if self.recall is not None else 0,
+            "cache_entries": (
+                _status_table_count(self.root / "qcache", cache._table if cache is not None else None)
+                if self.cfg.cache.enabled else 0
+            ),
+            "memory": (
+                _status_sqlite_counts(self.root / "memory.db", self._memory, ("sessions", "turns"))
+                if self.cfg.agent.memory_turns > 0 else {"sessions": 0, "turns": 0}
+            ),
+            "recall_entries": (
+                _status_table_count(self.root / "recall", recall._table if recall is not None else None)
+                if self.cfg.agent.recall_enabled else 0
+            ),
             "auth": bool(self.cfg.server.auth_token),
             "root": str(self.root),
         }

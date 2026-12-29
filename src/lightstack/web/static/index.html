@@ -338,7 +338,9 @@ async function boot() {
       const row = document.createElement('div');
       const label = document.createElement('b'); label.textContent = key;
       row.appendChild(label);
-      row.appendChild(document.createTextNode(': ' + (typeof value === 'object' ? JSON.stringify(value) : String(value))));
+      const observed = value === null ? 'not observed' : typeof value === 'object'
+        ? JSON.stringify(value, (_key, item) => item === null ? 'not observed' : item) : String(value);
+      row.appendChild(document.createTextNode(': ' + observed));
       info.appendChild(row);
     }
     await refreshUploads();
