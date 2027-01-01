@@ -200,3 +200,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a guided tour of every file
 - Knowledge-strip refinement of retrieved context (CRAG §4.4)
 - Per-hop evaluation in the harness (attribute failures to agent steps)
 - Late chunking / ColBERT-style multi-vector scoring
+
+## Product information
+
+[About, privacy, terms, licensing, security, accessibility and support](PRODUCT-INFORMATION.md).
